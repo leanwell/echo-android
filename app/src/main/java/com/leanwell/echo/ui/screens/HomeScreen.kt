@@ -35,6 +35,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.leanwell.echo.R
 import com.leanwell.echo.data.FakeData
 import com.leanwell.echo.model.ArtistSummary
@@ -175,13 +176,13 @@ fun HomeScreen(
             Spacer(modifier = Modifier.height(12.dp))
             LazyRow(
                 contentPadding = PaddingValues(horizontal = 21.dp),
-                horizontalArrangement = Arrangement.spacedBy(18.dp),
+                horizontalArrangement = Arrangement.spacedBy(20.dp),
             ) {
                 items(discoverArtists, key = { "artist_${it.id}" }) { artist ->
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         modifier = Modifier
-                            .width(92.dp)
+                            .width(136.dp)
                             .echoPressScale(0.94f) { onArtistClick(artist) },
                     ) {
                         EchoArtwork(
@@ -189,13 +190,13 @@ fun HomeScreen(
                             contentDescription = artist.name,
                             fallbackRes = null,
                             modifier = Modifier
-                                .size(86.dp)
+                                .size(128.dp)
                                 .clip(CircleShape),
                         )
                         Spacer(modifier = Modifier.height(8.dp))
                         Text(
                             text = artist.name,
-                            style = EchoTextStyles.CardMeta,
+                            style = EchoTextStyles.CardTitle.copy(fontSize = 13.sp),
                             color = EchoColors.White,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,

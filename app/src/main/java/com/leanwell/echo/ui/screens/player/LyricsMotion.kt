@@ -13,6 +13,92 @@ import kotlin.math.min
 import kotlin.math.sin
 
 internal const val BOUNCE_TAIL_MS = 200.0
+internal const val INTRO_NOTE_MIN_GAP_MS = 2000L
+internal const val INTERLUDE_NOTE_MIN_GAP_MS = 4500L
+internal const val NOTE_FADE_IN_MS = 300.0
+internal const val NOTE_FADE_OUT_MS = 300.0
+
+internal data class InterludeSlot(
+    val beforeLineIndex: Int,
+    val startMs: Long,
+    val endMs: Long,
+) {
+    val isIntro: Boolean
+        get() = beforeLineIndex == 0
+
+    val durationMs: Long
+        get() = (endMs - startMs).coerceAtLeast(1L)
+}
+
+internal data class InterludeNoteVisual(
+    val fillFrac: Float,
+    val opacity: Float,
+)
+
+internal fun computeInterludeSlots(
+    startMsList: List<Long>,
+    effectiveEndMsList: List<Long>,
+    isPlain: Boolean,
+): List<InterludeSlot> {
+    if (isPlain || startMsList.isEmpty()) {
+        return emptyList()
+    }
+    val slots = ArrayList<InterludeSlot>()
+    if (startMsList[0] >= INTRO_NOTE_MIN_GAP_MS) {
+        slots += InterludeSlot(
+            beforeLineIndex = 0,
+            startMs = 0L,
+            endMs = startMsList[0],
+        )
+    }
+    var runningMaxEndMs = 0L
+    for (i in 0 until startMsList.lastIndex) {
+        val lineEnd = effectiveEndMsList.getOrElse(i) { startMsList[i] }.coerceAtLeast(startMsList[i])
+        runningMaxEndMs = max(runningMaxEndMs, lineEnd)
+        val nextStart = startMsList[i + 1]
+        if (nextStart - runningMaxEndMs >= INTERLUDE_NOTE_MIN_GAP_MS) {
+            slots += InterludeSlot(
+                beforeLineIndex = i + 1,
+                startMs = runningMaxEndMs,
+                endMs = nextStart,
+            )
+        }
+    }
+    return slots
+}
+
+internal fun findActiveInterlude(
+    slots: List<InterludeSlot>,
+    posMs: Long,
+): InterludeSlot? = slots.firstOrNull { posMs >= it.startMs && posMs < it.endMs }
+
+internal fun computeInterludeNoteVisual(
+    slot: InterludeSlot,
+    smoothPosMs: Double,
+): InterludeNoteVisual {
+    val startD = slot.startMs.toDouble()
+    val endD = slot.endMs.toDouble()
+    if (smoothPosMs < startD) {
+        return InterludeNoteVisual(fillFrac = 0f, opacity = 0f)
+    }
+    if (smoothPosMs < endD) {
+        val raw = ((smoothPosMs - startD) / slot.durationMs.toDouble()).toFloat().coerceIn(0f, 1f)
+        val fillFrac = (raw * 0.85f + (raw * raw * (3f - 2f * raw)) * 0.15f).coerceIn(0f, 1f)
+        val opacity = if (slot.isIntro) {
+            1f
+        } else {
+            val fadeIn = ((smoothPosMs - startD) / NOTE_FADE_IN_MS).toFloat().coerceIn(0f, 1f)
+            fadeIn * fadeIn * (3f - 2f * fadeIn)
+        }
+        return InterludeNoteVisual(fillFrac = fillFrac, opacity = opacity)
+    }
+    if (smoothPosMs < endD + NOTE_FADE_OUT_MS) {
+        val fadeOut = ((smoothPosMs - endD) / NOTE_FADE_OUT_MS).toFloat().coerceIn(0f, 1f)
+        val opacity = 1f - fadeOut * fadeOut * (3f - 2f * fadeOut)
+        return InterludeNoteVisual(fillFrac = 1f, opacity = opacity)
+    }
+    return InterludeNoteVisual(fillFrac = 1f, opacity = 0f)
+}
 
 internal data class CubicBezier(
     val x1: Float,

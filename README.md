@@ -3,6 +3,21 @@
   <p>
     <strong>A lightweight, native Android YouTube Music client built with Kotlin, Jetpack Compose, and Rust.</strong>
   </p>
+  <p>
+    <a href="https://github.com/leanwell/echo-android/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/leanwell/echo-android/ci.yml?branch=main&amp;label=CI&amp;logo=githubactions&amp;logoColor=white&amp;style=flat" alt="CI" /></a>
+    <a href="https://github.com/leanwell/echo-android/actions/workflows/release-apk.yml"><img src="https://img.shields.io/github/actions/workflow/status/leanwell/echo-android/release-apk.yml?label=Release%20APK&amp;logo=githubactions&amp;logoColor=white&amp;style=flat" alt="Release APK" /></a>
+    <a href="https://github.com/leanwell/echo-android/releases/latest"><img src="https://img.shields.io/github/v/release/leanwell/echo-android?label=Release&amp;color=8A33D8&amp;style=flat" alt="Latest Release" /></a>
+    <a href="https://github.com/leanwell/echo-android/releases"><img src="https://img.shields.io/github/downloads/leanwell/echo-android/total?label=Downloads&amp;color=8A33D8&amp;style=flat" alt="Total Downloads" /></a>
+    <a href="#getting-started-android"><img src="https://img.shields.io/badge/Android-13%2B%20(API%2033)-3DDC84?logo=android&amp;logoColor=white&amp;style=flat" alt="Android 13+ (API 33)" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/github/license/leanwell/echo-android?label=License&amp;color=blue&amp;style=flat" alt="License" /></a>
+  </p>
+  <p>
+    <a href="https://github.com/leanwell/echo-android/releases/latest">
+      <img src="assets/download-apk-button.svg" width="236" alt="Download Latest APK" />
+    </a>
+    <br />
+    <sub>Opens the latest release — expand <strong>Assets</strong> and tap the <code>.apk</code> file to install (Android 13+).</sub>
+  </p>
 </div>
 
 ---
@@ -38,7 +53,7 @@ Echo brings native AGSL audio-reactive shaders, liquid glass surfaces, and sylla
 
 ### Maximized Player & Animated Artwork
 - **Adaptive Layouts**: Supports portrait square cover, full-bleed cover, and split landscape layouts with customizable cover transition styles (`Card Swap`, `Depth Flip`, etc.) and interactive `UP NEXT` / `LYRICS` panels.
-- **720p Motion Artwork**: Optional animated Apple Music album artwork playback with local cache management.
+- **720p Motion Artwork**: Optional animated album artwork playback powered by [artwork.boidu.dev](https://github.com/boidushya/artwork.boidu.dev) with local cache management.
 
 ### Karaoke Vocal Removal Suite
 - **4 Vocal-Removal Methods**: Switch seamlessly between **AI MDX-Net** (`UVR-MDX-NET-Inst_HQ_3.onnx` downloaded on demand ~70 MB via ONNX Runtime Android, with LRU stem caching and optional DSP preview while separating), **YouTube Music Instrumental** (auto-match with configurable duration tolerance), **Spectral STFT DSP**, and **Hard Phase Cancel**.
@@ -50,12 +65,19 @@ Echo brings native AGSL audio-reactive shaders, liquid glass surfaces, and sylla
 
 ### Audio-Reactive AGSL Shaders & Liquid Glass UI
 - **Dynamic Ambient Backdrop**: Real-time AGSL shader driven by album art dominant colors and live FFT audio beat reactivity, paired with `fletchmckee/liquid` glass navigation bars and overlays.
-- **Deep Customization**: Customizable seekbar colors (hue picker + album art matching), 8-tab Settings (`General`, `Look`, `Motion`, `Audio`, `EQ`, `Karaoke`, `Lyrics`, `About`), and clipboard JSON preferences Import / Export / Reset.
+- **Deep Customization**: Customizable seekbar colors (hue picker + album art matching), 7-tab Settings (`General`, `Look`, `Motion`, `Audio`, `EQ`, `Karaoke`, `Lyrics`) plus a dedicated bottom About & Updates section, and clipboard JSON preferences Import / Export / Reset.
 
 ## Getting Started (Android)
 
 ### Installing a Release APK
-Download the latest signed/unsigned APK from the [GitHub Releases](https://github.com/leanwell/echo-android/releases) page (requires **Android 13 / API 33** or newer).
+
+<p>
+  <a href="https://github.com/leanwell/echo-android/releases/latest">
+    <img src="assets/download-apk-button.svg" width="236" alt="Download Latest APK" />
+  </a>
+</p>
+
+Open the [latest release](https://github.com/leanwell/echo-android/releases/latest), expand **Assets**, and download the signed `.apk` file — requires **Android 13 / API 33** or newer.
 
 ### Prerequisites (Building from Source)
 - **Android Studio / Android SDK** with **Compile/Target SDK 37** (`minSdk = 33`) and **Android NDK** (`30.0.16248370` or newer)
@@ -100,7 +122,7 @@ cd echo-android
 ### AI Models, Lyrics APIs & Design Credits
 - **[UVR-MDX-NET](https://github.com/TRvlvr/model_repo)** (`UVR-MDX-NET-Inst_HQ_3.onnx`) — Optional on-device AI instrumental stem separation
 - **[Better Lyrics](https://github.com/boidushya/better-lyrics)** & **[Unison](https://unison.betterlyrics.org)** — Inspiration for the lyrics synchronization UI, shader controls, and TTML/word-sync API support
-- **[Better Lyrics Shaders](https://github.com/better-lyrics/shaders)** & **[artwork.boidu.dev](https://github.com/boidushya/artwork.boidu.dev)** (boidushya, GPL-3.0) — Inspiration and public API for optional Apple Music animated album artwork lookup
+- **[Better Lyrics Shaders](https://github.com/better-lyrics/shaders)** & **[artwork.boidu.dev](https://github.com/boidushya/artwork.boidu.dev)** (boidushya, GPL-3.0) — Inspiration and public API for optional animated album artwork lookup
 - **Featured Theme Inspirations**: `BetterLyrics` (`Default`, `HDR`, `Spotlight`), `Semicolonhope` (`Minimal`), `tposejank` (`Apple Music`), `chengggit` (`Dynamic Background`), and `drago-oo` (`Lucid`)
 - **[LRCLIB](https://lrclib.net)** & **NetEase** — Synchronized and plain lyrics API sources
 

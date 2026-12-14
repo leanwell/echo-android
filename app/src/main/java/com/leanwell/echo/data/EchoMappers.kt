@@ -146,7 +146,10 @@ fun RustArtistDetail.toArtistDetailUi(
     similarArtists = similarArtists.map { it.toArtistSummary() },
 )
 
-fun queryAudioOutputDevices(context: Context): List<AudioDevice> {
+fun queryAudioOutputDevices(
+    context: Context,
+    preferredDeviceId: Int? = null,
+): List<AudioDevice> {
     val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return emptyList()
     val outputs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
     if (outputs.isEmpty()) return emptyList()
@@ -168,6 +171,10 @@ fun queryAudioOutputDevices(context: Context): List<AudioDevice> {
             else -> 0
         }
     }
+
+    val hasPreferredMatch = preferredDeviceId != null &&
+        preferredDeviceId > 0 &&
+        prioritized.any { it.id == preferredDeviceId }
 
     var selectedAssigned = false
     for (info in prioritized) {
@@ -192,10 +199,10 @@ fun queryAudioOutputDevices(context: Context): List<AudioDevice> {
         }
         if (!seenLabels.add("$kind|$label")) continue
 
-        val isSelected = if (currentComm != null) {
-            currentComm.id == info.id
-        } else {
-            !selectedAssigned && devices.isEmpty()
+        val isSelected = when {
+            hasPreferredMatch -> info.id == preferredDeviceId
+            currentComm != null -> currentComm.id == info.id
+            else -> !selectedAssigned && devices.isEmpty()
         }
         if (isSelected) selectedAssigned = true
 

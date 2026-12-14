@@ -792,6 +792,10 @@ impl EchoCore {
             .send(AudioCommand::SetFocusDuckGain(gain.clamp(0.0, 1.0)));
     }
 
+    pub fn set_audio_output_device(&self, device_id: i32) {
+        self.audio.send(AudioCommand::SetOutputDevice(device_id));
+    }
+
     pub fn load_home(self: &Arc<Self>, force_refresh: bool) {
         let seq = {
             let mut s = self.state.write();

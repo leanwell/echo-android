@@ -39,6 +39,7 @@ import com.leanwell.echo.ui.components.EchoArtwork
 import com.leanwell.echo.ui.components.RecentCard
 import com.leanwell.echo.ui.components.SectionHeader
 import com.leanwell.echo.ui.components.TopPickCard
+import com.leanwell.echo.ui.glass.staticGlass
 import com.leanwell.echo.ui.motion.echoPressScale
 import com.leanwell.echo.ui.theme.EchoColors
 import com.leanwell.echo.ui.theme.EchoTextStyles
@@ -78,7 +79,11 @@ fun SavedScreen(
                 .fillMaxWidth()
                 .padding(horizontal = 21.dp)
                 .clip(RoundedCornerShape(16.dp))
-                .background(Color(0x1CFFFFFF))
+                .staticGlass(
+                    shape = RoundedCornerShape(16.dp),
+                    tint = Color(0x22141022),
+                    borderColor = EchoColors.GlassBorder,
+                )
                 .echoPressScale(0.97f, onClick = onOpenDownloads)
                 .padding(12.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -87,7 +92,10 @@ fun SavedScreen(
                 modifier = Modifier
                     .size(56.dp)
                     .clip(RoundedCornerShape(12.dp))
-                    .background(Color(0x2EFFFFFF)),
+                    .staticGlass(
+                        shape = RoundedCornerShape(12.dp),
+                        tint = Color(0x24FFFFFF),
+                    ),
                 contentAlignment = Alignment.Center,
             ) {
                 if (!downloadedCoverUrl.isNullOrBlank()) {

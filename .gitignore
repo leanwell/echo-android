@@ -22,3 +22,9 @@ app/src/main/jniLibs/
 .DS_Store
 Thumbs.db
 *.log
+
+# Android release signing keys & local signing config (NEVER commit)
+*.jks
+*.keystore
+keystore.properties
+signing/

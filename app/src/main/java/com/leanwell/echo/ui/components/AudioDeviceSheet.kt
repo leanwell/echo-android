@@ -1,8 +1,8 @@
 package com.leanwell.echo.ui.components
 
 import android.content.Context
-import android.content.Intent
-import android.provider.Settings
+import android.media.MediaRouter2
+import android.os.Build
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -164,7 +164,6 @@ fun AudioDeviceSheet(
                                     .background(EchoColors.SheetSelectedOverlay)
                                     .clickable {
                                         onSelectDevice(device)
-                                        openSystemMediaOutput(context)
                                     },
                             ) {
                                 // Left bright pill portion matching Figma `Air Pods Max` highlight
@@ -219,7 +218,6 @@ fun AudioDeviceSheet(
                                     .background(Color(0x28FFFFFF))
                                     .clickable {
                                         onSelectDevice(device)
-                                        openSystemMediaOutput(context)
                                     }
                                     .padding(horizontal = 16.dp),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -257,7 +255,11 @@ fun AudioDeviceSheet(
                         enabled = shadersEnabled,
                     )
                     .border(1.dp, EchoColors.GlassBorder, RoundedCornerShape(23.dp))
-                    .clickable { openSystemMediaOutput(context) }
+                    .clickable {
+                        if (!openSystemMediaOutput(context)) {
+                            onDismiss()
+                        }
+                    }
                     .padding(horizontal = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -277,22 +279,11 @@ fun AudioDeviceSheet(
     }
 }
 
-private fun openSystemMediaOutput(context: Context) {
-    val switcherIntent = Intent("com.android.systemui.action.LAUNCH_MEDIA_OUTPUT_DIALOG").apply {
-        putExtra("package_name", context.packageName)
-        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+private fun openSystemMediaOutput(context: Context): Boolean {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        return runCatching {
+            MediaRouter2.getInstance(context).showSystemOutputSwitcher()
+        }.getOrDefault(false)
     }
-    if (runCatching { context.startActivity(switcherIntent) }.isSuccess) {
-        return
-    }
-    val btIntent = Intent(Settings.ACTION_BLUETOOTH_SETTINGS).apply {
-        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    }
-    if (runCatching { context.startActivity(btIntent) }.isSuccess) {
-        return
-    }
-    val soundIntent = Intent(Settings.ACTION_SOUND_SETTINGS).apply {
-        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    }
-    runCatching { context.startActivity(soundIntent) }
+    return false
 }

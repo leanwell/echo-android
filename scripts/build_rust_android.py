@@ -44,17 +44,21 @@ def version_key(name: str) -> tuple[int, ...]:
 
 
 def locate_ndk_and_cmake(sdk_dir: Path) -> tuple[Path, Path | None]:
-    ndk_root = sdk_dir / "ndk"
-    if not ndk_root.exists():
-        raise RuntimeError(f"NDK directory not found at {ndk_root}")
-    ndk_versions = sorted(
-        [d for d in ndk_root.iterdir() if d.is_dir()],
-        key=lambda d: version_key(d.name),
-        reverse=True,
-    )
-    if not ndk_versions:
-        raise RuntimeError(f"No NDK versions installed under {ndk_root}")
-    ndk_dir = ndk_versions[0]
+    env_ndk = os.environ.get("ANDROID_NDK_HOME") or os.environ.get("ANDROID_NDK_ROOT")
+    if env_ndk and Path(env_ndk).exists():
+        ndk_dir = Path(env_ndk)
+    else:
+        ndk_root = sdk_dir / "ndk"
+        if not ndk_root.exists():
+            raise RuntimeError(f"NDK directory not found at {ndk_root}")
+        ndk_versions = sorted(
+            [d for d in ndk_root.iterdir() if d.is_dir()],
+            key=lambda d: version_key(d.name),
+            reverse=True,
+        )
+        if not ndk_versions:
+            raise RuntimeError(f"No NDK versions installed under {ndk_root}")
+        ndk_dir = ndk_versions[0]
 
     cmake_bin: Path | None = None
     cmake_root = sdk_dir / "cmake"
@@ -67,6 +71,13 @@ def locate_ndk_and_cmake(sdk_dir: Path) -> tuple[Path, Path | None]:
         if cmake_versions:
             cmake_bin = cmake_versions[0] / "bin"
     return ndk_dir, cmake_bin
+
+
+def resolve_libclang_dir(llvm_prebuilt: Path, llvm_bin: Path) -> Path:
+    for candidate_dir in (llvm_prebuilt / "lib64", llvm_prebuilt / "lib", llvm_bin):
+        if candidate_dir.exists() and any(candidate_dir.glob("libclang.*")):
+            return candidate_dir
+    return llvm_bin
 
 
 def verify_16k_alignment(ndk_dir: Path, so_path: Path) -> None:
@@ -130,7 +141,7 @@ def main() -> int:
     base_env["ANDROID_HOME"] = str(sdk_dir)
     base_env["ANDROID_NDK_HOME"] = str(ndk_dir)
     base_env["CMAKE_POLICY_VERSION_MINIMUM"] = "3.5"
-    base_env["LIBCLANG_PATH"] = str(llvm_bin)
+    base_env["LIBCLANG_PATH"] = str(resolve_libclang_dir(llvm_prebuilt, llvm_bin))
     base_env["CLANG_PATH"] = str(llvm_bin / f"clang{exe_ext}")
     if cmake_bin is not None:
         base_env["PATH"] = f"{cmake_bin}{os.pathsep}{llvm_bin}{os.pathsep}{base_env.get('PATH', '')}"

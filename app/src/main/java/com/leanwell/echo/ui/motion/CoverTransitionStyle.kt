@@ -25,8 +25,10 @@ enum class CoverTransitionStyle(
     ;
 
     companion object {
-        fun fromKey(key: String?): CoverTransitionStyle =
-            entries.firstOrNull { it.key == key } ?: CARD_SWAP
+        fun fromKey(
+            key: String?,
+            default: CoverTransitionStyle = CARD_SWAP,
+        ): CoverTransitionStyle = entries.firstOrNull { it.key == key } ?: default
     }
 }
 
@@ -39,7 +41,7 @@ object CoverTransitionPrefs {
     fun loadPortrait(context: Context): CoverTransitionStyle {
         val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getString(KEY_PORTRAIT, null)
-        return CoverTransitionStyle.fromKey(raw)
+        return CoverTransitionStyle.fromKey(raw, CoverTransitionStyle.CARD_SWAP)
     }
 
     fun savePortrait(context: Context, style: CoverTransitionStyle) {
@@ -52,7 +54,7 @@ object CoverTransitionPrefs {
     fun loadFullBleed(context: Context): CoverTransitionStyle {
         val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getString(KEY_FULL_BLEED, null)
-        return CoverTransitionStyle.fromKey(raw)
+        return CoverTransitionStyle.fromKey(raw, CoverTransitionStyle.CROSSFADE)
     }
 
     fun saveFullBleed(context: Context, style: CoverTransitionStyle) {
@@ -65,7 +67,7 @@ object CoverTransitionPrefs {
     fun loadLandscape(context: Context): CoverTransitionStyle {
         val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getString(KEY_LANDSCAPE, null)
-        return CoverTransitionStyle.fromKey(raw)
+        return CoverTransitionStyle.fromKey(raw, CoverTransitionStyle.SLIDE)
     }
 
     fun saveLandscape(context: Context, style: CoverTransitionStyle) {

@@ -24,7 +24,7 @@ object SettingsJsonCodec {
     fun defaultLyricsSettings(): LyricsSettings = LyricsSettings(
         theme = LyricsTheme.SPOTLIGHT,
         glow = true,
-        align = LyricsAlign.CENTER,
+        align = LyricsAlign.LEFT,
         fontSize = 32.0f,
         lineGap = 24.0f,
         wordSync = true,
@@ -459,6 +459,9 @@ object SettingsJsonCodec {
 
     private fun Map<String, Any?>.str(key: String, fallback: String): String =
         (this[key] as? String) ?: fallback
+
+    internal fun parseJsonObject(json: String): Map<String, Any?> =
+        MiniJsonParser(json).parseRootObject()
 
     private class MiniJsonParser(private val src: String) {
         private var pos = 0

@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="244" height="48" viewBox="0 0 244 48" fill="none" role="img" aria-label="Download Latest APK">
+  <defs>
+    <linearGradient id="echoBtnGrad" x1="0" y1="0" x2="244" y2="48" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#9D44F0" />
+      <stop offset="55%" stop-color="#8A33D8" />
+      <stop offset="100%" stop-color="#6821B8" />
+    </linearGradient>
+    <linearGradient id="echoSheen" x1="122" y1="0" x2="122" y2="24" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.18" />
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0" />
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="242" height="46" rx="23" fill="url(#echoBtnGrad)" />
+  <rect x="1" y="1" width="242" height="23" rx="23" fill="url(#echoSheen)" />
+  <rect x="1" y="1" width="242" height="46" rx="23" stroke="#FFFFFF" stroke-opacity="0.25" stroke-width="1.2" />
+  <g transform="translate(22, 14)" stroke="#FFFFFF" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M10 2v11" />
+    <path d="M5.5 9.5L10 14l4.5-4.5" />
+    <path d="M3 15.5v1.5a1.5 1.5 0 0 0 1.5 1.5h11a1.5 1.5 0 0 0 1.5-1.5v-1.5" />
+  </g>
+  <text x="134" y="29" text-anchor="middle" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="15" font-weight="600" letter-spacing="0.2">Download Latest APK</text>
+</svg>

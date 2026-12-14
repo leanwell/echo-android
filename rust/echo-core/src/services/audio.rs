@@ -192,6 +192,7 @@ pub enum AudioCommand {
     Seek(Duration),
     SetVolume(f32),
     SetFocusDuckGain(f32),
+    SetOutputDevice(i32),
     Stop,
     Shutdown,
 }
@@ -1347,6 +1348,7 @@ fn run_audio_worker(
     let mut fade_in: Option<FadeInState> = None;
     let mut volume: f32 = 0.85;
     let mut focus_duck_gain: f32 = 1.0;
+    let mut desired_output_device_id: i32 = 0;
     let mut crossfade_enabled = false;
     let mut crossfade_intensity: f32 = 0.50;
     let mut stream_gen: u64 = 0;
@@ -1437,6 +1439,12 @@ fn run_audio_worker(
                         && fade_in.is_none()
                     {
                         p.set_volume(volume * focus_duck_gain);
+                    }
+                }
+                AudioCommand::SetOutputDevice(dev_id) => {
+                    desired_output_device_id = dev_id;
+                    if let Some(sink) = &device_sink {
+                        sink.set_output_device(dev_id);
                     }
                 }
                 AudioCommand::SetCrossfade { enabled, intensity } => {
@@ -1722,6 +1730,7 @@ fn run_audio_worker(
                         crossfade_enabled,
                         crossfade_intensity,
                         volume * focus_duck_gain,
+                        desired_output_device_id,
                         &mut device_sink,
                         &mut player,
                         &mut fading_out,
@@ -1767,6 +1776,7 @@ fn run_audio_worker(
                         crossfade_enabled,
                         crossfade_intensity,
                         volume * focus_duck_gain,
+                        desired_output_device_id,
                         &mut device_sink,
                         &mut player,
                         &mut fading_out,
@@ -1810,6 +1820,7 @@ fn run_audio_worker(
                         crossfade_enabled,
                         crossfade_intensity,
                         volume * focus_duck_gain,
+                        desired_output_device_id,
                         &mut device_sink,
                         &mut player,
                         &mut fading_out,
@@ -2212,6 +2223,7 @@ fn start_playback_from_result<R: Read + Seek + Send + Sync + 'static>(
     crossfade_enabled: bool,
     crossfade_intensity: f32,
     volume: f32,
+    desired_output_device_id: i32,
     device_sink: &mut Option<AudioSinkBackend>,
     player: &mut Option<Player>,
     fading_out: &mut Option<FadeOutPlayer>,
@@ -2248,7 +2260,7 @@ fn start_playback_from_result<R: Read + Seek + Send + Sync + 'static>(
     }
 
     if device_sink.is_none() {
-        match AudioSinkBackend::open() {
+        match AudioSinkBackend::open_with_device(desired_output_device_id) {
             Ok(sink) => {
                 *device_sink = Some(sink);
             }

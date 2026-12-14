@@ -1,5 +1,6 @@
 package com.leanwell.echo.state
 
+import android.content.Context
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
@@ -44,6 +45,7 @@ import uniffi.echo_core.UiStateSnapshot
 @Stable
 class EchoAppState(
     val repository: EchoCoreRepository? = null,
+    initialGlassConfigs: EchoGlassConfigs = EchoGlassConfigs(),
 ) {
     var currentTab by mutableStateOf(NavTab.Home)
     var openAlbum by mutableStateOf<Album?>(null)
@@ -82,6 +84,8 @@ class EchoAppState(
         private set
     var activeDownloadProgress by mutableStateOf<Map<String, Float>>(emptyMap())
         private set
+    var downloadsOrderIds by mutableStateOf<List<String>>(emptyList())
+        private set
     var keepScreenAwake by mutableStateOf(false)
     var sleepTimerOption by mutableStateOf(SleepTimerOption.Off)
     var sleepTimerRemainingMs by mutableLongStateOf(0L)
@@ -118,8 +122,9 @@ class EchoAppState(
 
     // Audio devices & overlays
     var devices by mutableStateOf(FakeData.audioDevices)
+    var selectedAudioDeviceId by mutableStateOf<Int?>(null)
     var overlay by mutableStateOf<OverlayState>(OverlayState.None)
-    var glassConfigs by mutableStateOf(EchoGlassConfigs())
+    var glassConfigs by mutableStateOf(initialGlassConfigs)
     val savedTrackIds = mutableStateMapOf<String, Boolean>().apply {
         put(FakeData.roarTrack.id, true)
         put(FakeData.somedayTrack.id, true)
@@ -263,7 +268,8 @@ class EchoAppState(
     }
 
     private fun buildDownloadsAlbum(tracks: List<Track>): Album {
-        val combined = (activeDownloadTracks + tracks).distinctBy { it.id }
+        val orderedCompleted = applyDownloadsOrder(tracks, downloadsOrderIds)
+        val combined = (activeDownloadTracks + orderedCompleted).distinctBy { it.id }
         val cover = combined.firstOrNull { !it.thumbnailUrl.isNullOrBlank() }?.thumbnailUrl
         val dlCount = downloadedTracks.size
         val activeCount = activeDownloadTracks.size
@@ -283,6 +289,52 @@ class EchoAppState(
             thumbnailUrl = cover,
             isPlaylist = true,
         )
+    }
+
+    fun setInitialDownloadsOrder(orderIds: List<String>) {
+        downloadsOrderIds = orderIds
+        if (openAlbum?.id == DOWNLOADS_ALBUM_ID) {
+            openAlbum = buildDownloadsAlbum(downloadedTracks)
+        }
+    }
+
+    fun moveDownloadedTrack(
+        fromDisplayedIndex: Int,
+        toDisplayedIndex: Int,
+        onPersist: (List<String>) -> Unit,
+    ) {
+        val ordered = applyDownloadsOrder(downloadedTracks, downloadsOrderIds)
+        val activeIds = activeDownloadTracks.map { it.id }.toHashSet()
+        val pinnedPrefix = activeDownloadTracks.distinctBy { it.id }.size
+        // Only reorder completed downloads below any active in-progress rows
+        val fromIdx = fromDisplayedIndex - pinnedPrefix
+        val toIdx = toDisplayedIndex - pinnedPrefix
+        if (fromIdx !in ordered.indices || toIdx !in ordered.indices || fromIdx == toIdx) return
+        val mutable = ordered.filterNot { it.id in activeIds }.toMutableList()
+        if (fromIdx !in mutable.indices || toIdx !in mutable.indices) return
+        val moved = mutable.removeAt(fromIdx)
+        mutable.add(toIdx, moved)
+        val newIds = mutable.map { it.id }
+        downloadsOrderIds = newIds
+        onPersist(newIds)
+        if (openAlbum?.id == DOWNLOADS_ALBUM_ID) {
+            openAlbum = buildDownloadsAlbum(downloadedTracks)
+        }
+    }
+
+    fun resetDownloadsOrder(onClear: () -> Unit) {
+        downloadsOrderIds = emptyList()
+        onClear()
+        if (openAlbum?.id == DOWNLOADS_ALBUM_ID) {
+            openAlbum = buildDownloadsAlbum(downloadedTracks)
+        }
+    }
+
+    fun deleteAllDownloads() {
+        val repo = repository ?: return
+        downloadedTrackIds.toList().forEach { id ->
+            repo.removeDownloadedTrack(id)
+        }
     }
 
     fun openArtistDetail(artist: ArtistSummary, scope: CoroutineScope) {
@@ -589,11 +641,18 @@ class EchoAppState(
     }
 
     fun selectAudioDevice(device: AudioDevice) {
+        val devId = device.id.toIntOrNull() ?: 0
+        selectedAudioDeviceId = devId
         devices = devices.map { it.copy(isSelected = it.id == device.id) }
+        repository?.setAudioOutputDevice(devId)
     }
 
     fun resetGlassConfig(target: GlassTarget) {
         glassConfigs = glassConfigs.resetTarget(target)
+    }
+
+    fun resetAllGlassConfigs() {
+        glassConfigs = EchoGlassConfigs()
     }
 
     fun updatePlayerMode(mode: PlayerMode) {
@@ -768,10 +827,52 @@ class EchoAppState(
 }
 
 @Composable
-fun rememberEchoAppState(repository: EchoCoreRepository? = null): EchoAppState =
-    remember(repository) { EchoAppState(repository) }
+fun rememberEchoAppState(
+    repository: EchoCoreRepository? = null,
+    initialGlassConfigs: EchoGlassConfigs = EchoGlassConfigs(),
+): EchoAppState =
+    remember(repository) { EchoAppState(repository, initialGlassConfigs) }
 
 const val DOWNLOADS_ALBUM_ID = "local-downloads"
+
+fun applyDownloadsOrder(tracks: List<Track>, savedOrder: List<String>): List<Track> {
+    if (savedOrder.isEmpty() || tracks.isEmpty()) return tracks
+    val rank = HashMap<String, Int>(savedOrder.size)
+    savedOrder.forEachIndexed { idx, id ->
+        if (!rank.containsKey(id)) rank[id] = idx
+    }
+    val unranked = tracks.filter { !rank.containsKey(it.id) }
+    val ranked = tracks.filter { rank.containsKey(it.id) }.sortedBy { rank[it.id] }
+    return unranked + ranked
+}
+
+object DownloadsOrderPrefs {
+    private const val PREFS_NAME = "echo_ui_prefs"
+    private const val KEY_ORDER = "downloads_custom_order"
+
+    fun loadOrder(context: Context): List<String> {
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_ORDER, null)
+            ?.trim()
+            .orEmpty()
+        if (raw.isEmpty()) return emptyList()
+        return raw.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+    }
+
+    fun saveOrder(context: Context, orderedIds: List<String>) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_ORDER, orderedIds.joinToString(","))
+            .apply()
+    }
+
+    fun clearOrder(context: Context) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .remove(KEY_ORDER)
+            .apply()
+    }
+}
 
 enum class SleepTimerOption(val label: String, val durationMs: Long?) {
     Off("Off", null),

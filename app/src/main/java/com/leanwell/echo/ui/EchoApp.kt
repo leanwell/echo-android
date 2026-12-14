@@ -12,6 +12,8 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.Uri
+import android.os.SystemClock
 import android.view.WindowManager
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -110,12 +112,15 @@ import kotlin.math.roundToInt
 import com.leanwell.echo.R
 import coil3.SingletonImageLoader
 import com.leanwell.echo.audio.AiStemSeparator
+import com.leanwell.echo.data.AppUpdateChecker
 import com.leanwell.echo.data.EchoCoreRepository
 import com.leanwell.echo.data.ErrorBanner
 import com.leanwell.echo.data.FakeData
 import com.leanwell.echo.data.MotionArtManager
 import com.leanwell.echo.data.SettingsJsonCodec
 import com.leanwell.echo.data.TrackArtworkState
+import com.leanwell.echo.data.UpdateCheckState
+import com.leanwell.echo.data.UpdatePrefs
 import com.leanwell.echo.data.isValidYtmVideoId
 import com.leanwell.echo.data.queryAudioOutputDevices
 import com.leanwell.echo.data.toArtistSummary
@@ -129,6 +134,8 @@ import com.leanwell.echo.model.OverlayState
 import com.leanwell.echo.model.PlayerMode
 import com.leanwell.echo.model.Track
 import com.leanwell.echo.service.EchoPlaybackService
+import com.leanwell.echo.state.DOWNLOADS_ALBUM_ID
+import com.leanwell.echo.state.DownloadsOrderPrefs
 import com.leanwell.echo.state.EchoAppState
 import com.leanwell.echo.state.SleepTimerOption
 import com.leanwell.echo.state.rememberEchoAppState
@@ -143,6 +150,8 @@ import com.leanwell.echo.ui.components.ErrorDetailModal
 import com.leanwell.echo.ui.components.MenuPopup
 import com.leanwell.echo.ui.components.MiniPlayerDisc
 import com.leanwell.echo.ui.components.MiniPlayerExpandedPill
+import com.leanwell.echo.ui.glass.EchoGlassConfigs
+import com.leanwell.echo.ui.glass.GlassConfigPrefs
 import com.leanwell.echo.ui.glass.GlassTarget
 import com.leanwell.echo.ui.glass.LocalEchoGlassConfigs
 import com.leanwell.echo.ui.glass.echoLiquid
@@ -170,6 +179,7 @@ import io.github.fletchmckee.liquid.rememberLiquidState
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import androidx.compose.runtime.collectAsState
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -189,7 +199,15 @@ fun EchoApp(
     repository: EchoCoreRepository? = null,
     motionArtManager: MotionArtManager? = null,
     aiStemSeparator: AiStemSeparator? = null,
-    state: EchoAppState = rememberEchoAppState(repository),
+    state: EchoAppState = rememberEchoAppState(
+        repository = repository,
+        initialGlassConfigs = if (LocalInspectionMode.current) {
+            EchoGlassConfigs()
+        } else {
+            val ctx = LocalContext.current
+            remember(ctx) { GlassConfigPrefs.load(ctx) }
+        },
+    ),
     modifier: Modifier = Modifier,
 ) {
     val mainState = rememberLiquidState()
@@ -220,6 +238,26 @@ fun EchoApp(
     var portraitCoverTransition by remember { mutableStateOf(CoverTransitionPrefs.loadPortrait(context)) }
     var fullBleedCoverTransition by remember { mutableStateOf(CoverTransitionPrefs.loadFullBleed(context)) }
     var landscapeCoverTransition by remember { mutableStateOf(CoverTransitionPrefs.loadLandscape(context)) }
+    var glassTunerUnlocked by remember(context, isInspection) {
+        mutableStateOf(if (isInspection) false else GlassConfigPrefs.isTunerUnlocked(context))
+    }
+    val currentVersionName = remember(context, isInspection) {
+        if (isInspection) "0.1.2" else AppUpdateChecker.installedVersion(context)
+    }
+    var autoCheckUpdates by remember(context, isInspection) {
+        mutableStateOf(if (isInspection) true else UpdatePrefs.isAutoCheckEnabled(context))
+    }
+    var hideUpdateNotifications by remember(context, isInspection) {
+        mutableStateOf(if (isInspection) false else UpdatePrefs.isHideNotificationsEnabled(context))
+    }
+    var updateCheckState by remember { mutableStateOf<UpdateCheckState>(UpdateCheckState.Idle) }
+    var lastAutoCheckElapsedMs by remember { mutableStateOf(-1L) }
+
+    LaunchedEffect(state, context, isInspection) {
+        if (!isInspection) {
+            state.setInitialDownloadsOrder(DownloadsOrderPrefs.loadOrder(context))
+        }
+    }
 
     // Hide status bar & Android navigation bar automatically in Landscape and Portrait Fullscreen Lyrics
     DisposableEffect(isLandscape, state.isPlayerExpanded, state.playerMode, context, hostView) {
@@ -334,6 +372,47 @@ fun EchoApp(
     var activeToast by remember { mutableStateOf<String?>(null) }
     var storageStats by remember { mutableStateOf<TempStorageStats?>(null) }
 
+    fun triggerUpdateCheck(manual: Boolean) {
+        if (isInspection || updateCheckState is UpdateCheckState.Checking) return
+        updateCheckState = UpdateCheckState.Checking
+        coroutineScope.launch {
+            val result = AppUpdateChecker.checkLatestRelease(currentVersionName)
+            updateCheckState = result
+            when (result) {
+                is UpdateCheckState.Available -> {
+                    if (manual || !hideUpdateNotifications) {
+                        activeToast = "Update available: v${result.info.version}"
+                    }
+                }
+                is UpdateCheckState.UpToDate -> {
+                    if (manual) {
+                        activeToast = "Echo is up to date (v${result.currentVersion})"
+                    }
+                }
+                is UpdateCheckState.Error -> {
+                    if (manual) {
+                        activeToast = "Update check failed: ${result.message}"
+                    }
+                }
+                else -> Unit
+            }
+        }
+    }
+
+    LaunchedEffect(isAppVisible, autoCheckUpdates, isInspection) {
+        if (isInspection || !isAppVisible || !autoCheckUpdates) return@LaunchedEffect
+        val now = SystemClock.elapsedRealtime()
+        val shouldCheck = updateCheckState is UpdateCheckState.Idle ||
+            updateCheckState is UpdateCheckState.Error ||
+            (lastAutoCheckElapsedMs >= 0L && now - lastAutoCheckElapsedMs >= 3_600_000L)
+        if (!shouldCheck) return@LaunchedEffect
+        delay(1500L)
+        lastAutoCheckElapsedMs = SystemClock.elapsedRealtime()
+        triggerUpdateCheck(manual = false)
+    }
+
+    val showUpdateBadge = updateCheckState is UpdateCheckState.Available && !hideUpdateNotifications
+
     LaunchedEffect(activeToast) {
         if (activeToast != null) {
             delay(2600L)
@@ -404,7 +483,7 @@ fun EchoApp(
 
     LaunchedEffect(state.overlay, context, isInspection) {
         if (!isInspection && state.overlay == OverlayState.AudioDevices) {
-            val realDevices = queryAudioOutputDevices(context)
+            val realDevices = queryAudioOutputDevices(context, state.selectedAudioDeviceId)
             if (realDevices.isNotEmpty()) {
                 state.devices = realDevices
             }
@@ -790,6 +869,40 @@ fun EchoApp(
                     } else {
                         null
                     },
+                    onMoveDownloadTrack = if (openAlbum.id == DOWNLOADS_ALBUM_ID) {
+                        { fromIdx, toIdx ->
+                            state.moveDownloadedTrack(fromIdx, toIdx) { ordered ->
+                                if (!isInspection) {
+                                    DownloadsOrderPrefs.saveOrder(context, ordered)
+                                }
+                            }
+                        }
+                    } else {
+                        null
+                    },
+                    hasCustomDownloadsOrder = state.downloadsOrderIds.isNotEmpty(),
+                    onResetDownloadsOrder = if (openAlbum.id == DOWNLOADS_ALBUM_ID) {
+                        {
+                            state.resetDownloadsOrder {
+                                if (!isInspection) {
+                                    DownloadsOrderPrefs.clearOrder(context)
+                                }
+                            }
+                            activeToast = "Reset Downloads order"
+                        }
+                    } else {
+                        null
+                    },
+                    onDeleteAllDownloads = if (openAlbum.id == DOWNLOADS_ALBUM_ID) {
+                        {
+                            state.deleteAllDownloads()
+                            if (!isInspection) {
+                                DownloadsOrderPrefs.clearOrder(context)
+                            }
+                        }
+                    } else {
+                        null
+                    },
                 )
             } else if (openArtist != null) {
                 ArtistDetailScreen(
@@ -1106,8 +1219,32 @@ fun EchoApp(
                                     }
                                 },
                                 glassConfigs = state.glassConfigs,
-                                onGlassConfigsChange = { state.glassConfigs = it },
-                                onResetGlassTarget = state::resetGlassConfig,
+                                glassTunerUnlocked = glassTunerUnlocked,
+                                onGlassTunerUnlockedChange = { unlocked ->
+                                    glassTunerUnlocked = unlocked
+                                    if (!isInspection) {
+                                        GlassConfigPrefs.setTunerUnlocked(context, unlocked)
+                                    }
+                                },
+                                onGlassConfigsChange = { updated ->
+                                    state.glassConfigs = updated
+                                    if (!isInspection) {
+                                        GlassConfigPrefs.save(context, updated)
+                                    }
+                                },
+                                onResetGlassTarget = { target ->
+                                    state.resetGlassConfig(target)
+                                    if (!isInspection) {
+                                        GlassConfigPrefs.save(context, state.glassConfigs)
+                                    }
+                                },
+                                onResetAllGlass = {
+                                    state.resetAllGlassConfigs()
+                                    if (!isInspection) {
+                                        GlassConfigPrefs.save(context, state.glassConfigs)
+                                    }
+                                },
+                                onShowToast = { msg -> activeToast = msg },
                                 appSettings = currentAppSettings,
                                 storageStats = storageStats,
                                 onUpdateAppSettings = if (repository != null) {
@@ -1169,6 +1306,33 @@ fun EchoApp(
                                 onLandscapeCoverTransitionChange = { style ->
                                     landscapeCoverTransition = style
                                     CoverTransitionPrefs.saveLandscape(context, style)
+                                },
+                                currentVersionName = currentVersionName,
+                                updateCheckState = updateCheckState,
+                                autoCheckUpdates = autoCheckUpdates,
+                                hideUpdateNotifications = hideUpdateNotifications,
+                                onCheckForUpdates = { triggerUpdateCheck(manual = true) },
+                                onToggleAutoCheckUpdates = { enabled ->
+                                    autoCheckUpdates = enabled
+                                    if (!isInspection) {
+                                        UpdatePrefs.setAutoCheckEnabled(context, enabled)
+                                    }
+                                    if (enabled && updateCheckState is UpdateCheckState.Idle) {
+                                        triggerUpdateCheck(manual = false)
+                                    }
+                                },
+                                onToggleHideUpdateNotifications = { hidden ->
+                                    hideUpdateNotifications = hidden
+                                    if (!isInspection) {
+                                        UpdatePrefs.setHideNotificationsEnabled(context, hidden)
+                                    }
+                                },
+                                onOpenReleaseUrl = { url ->
+                                    runCatching {
+                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                                    }.onFailure {
+                                        activeToast = "Unable to open release link"
+                                    }
                                 },
                                 onClearStemCache = if (aiStemSeparator != null && repository != null) {
                                     {
@@ -1341,6 +1505,7 @@ fun EchoApp(
                     collapsedToActiveOnly = false,
                     shadersEnabled = shadersEnabled,
                     isLandscape = isLandscape,
+                    showSettingsUpdateBadge = showUpdateBadge,
                     onSelectTab = state::selectTab,
                     modifier = bottomDockModifier,
                 )
@@ -1366,6 +1531,7 @@ fun EchoApp(
                         collapsedToActiveOnly = state.miniPlayerExpandedPill,
                         shadersEnabled = shadersEnabled,
                         isLandscape = isLandscape,
+                        showSettingsUpdateBadge = showUpdateBadge,
                         onSelectTab = { tab ->
                             if (state.miniPlayerExpandedPill) {
                                 state.miniPlayerExpandedPill = false
@@ -1782,7 +1948,10 @@ fun EchoApp(
                         track = state.currentTrack ?: FakeData.somedayTrack,
                         devices = state.devices,
                         shadersEnabled = shadersEnabled,
-                        onSelectDevice = { dev -> state.selectAudioDevice(dev) },
+                        onSelectDevice = { dev ->
+                            state.selectAudioDevice(dev)
+                            activeToast = "Audio output: ${dev.name}"
+                        },
                         onDismiss = { state.overlay = OverlayState.None },
                     )
                 }
@@ -1946,7 +2115,7 @@ private fun SearchFilterRow(
         SearchFilter.entries.forEach { filter ->
             val isSelected = filter == selected
             val chipTint by animateColorAsState(
-                targetValue = if (isSelected) EchoColors.EchoPurple else Color(0x1EFFFFFF),
+                targetValue = if (isSelected) EchoColors.EchoPurple.copy(alpha = 0.85f) else Color(0x22141022),
                 animationSpec = tween(durationMillis = 180),
                 label = "searchFilterTint",
             )
@@ -1955,6 +2124,7 @@ private fun SearchFilterRow(
                     .staticGlass(
                         shape = RoundedCornerShape(16.dp),
                         tint = chipTint,
+                        borderColor = if (isSelected) EchoColors.EchoPurple else EchoColors.GlassBorder,
                     )
                     .echoPressScale(0.93f) { onSelect(filter) }
                     .padding(horizontal = 14.dp, vertical = 7.dp),
@@ -1975,13 +2145,25 @@ private fun SearchResultRow(
     track: Track,
     onSelectTrack: (Track) -> Unit,
     onMoreClick: (Track, Offset) -> Unit,
-    horizontalPaddingDp: Int = 6,
+    horizontalPaddingDp: Int = 10,
+    glassContainer: Boolean = true,
 ) {
     var moreAnchor by remember { mutableStateOf(Offset.Zero) }
+    val rowShape = RoundedCornerShape(14.dp)
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
+            .then(
+                if (glassContainer) {
+                    Modifier.staticGlass(
+                        shape = rowShape,
+                        tint = Color(0x1C141022),
+                        borderColor = EchoColors.GlassBorder.copy(alpha = 0.55f),
+                    )
+                } else {
+                    Modifier.clip(RoundedCornerShape(12.dp))
+                },
+            )
             .echoPressScale(0.97f) { onSelectTrack(track) }
             .padding(horizontal = horizontalPaddingDp.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -2153,7 +2335,8 @@ private fun SearchTabScreen(
                 .height(44.dp)
                 .staticGlass(
                     shape = RoundedCornerShape(22.dp),
-                    tint = Color(0x1EFFFFFF),
+                    tint = Color(0x26141022),
+                    borderColor = EchoColors.GlassBorder,
                 )
                 .padding(horizontal = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -2188,6 +2371,22 @@ private fun SearchTabScreen(
                     ),
                     modifier = Modifier.fillMaxWidth(),
                 )
+            }
+            if (query.isNotEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .size(26.dp)
+                        .clip(CircleShape)
+                        .clickable { query = "" },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_close),
+                        contentDescription = "Clear search",
+                        tint = EchoColors.TextSecondary,
+                        modifier = Modifier.size(14.dp),
+                    )
+                }
             }
         }
         Spacer(modifier = Modifier.height(12.dp))
@@ -2229,7 +2428,8 @@ private fun SearchTabScreen(
                         modifier = Modifier
                             .staticGlass(
                                 shape = RoundedCornerShape(14.dp),
-                                tint = Color(0x1EFFFFFF),
+                                tint = Color(0x22141022),
+                                borderColor = EchoColors.GlassBorder,
                             )
                             .padding(horizontal = 10.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -2261,18 +2461,23 @@ private fun SearchTabScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .animateContentSize(EchoMotion.SpatialIntSizeSpring),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             if (selectedFilter == SearchFilter.Artists || (selectedFilter == SearchFilter.All && artists.isNotEmpty())) {
                 artists.take(if (selectedFilter == SearchFilter.All) 3 else 15).forEach { artist ->
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
+                            .staticGlass(
+                                shape = RoundedCornerShape(14.dp),
+                                tint = Color(0x1C141022),
+                                borderColor = EchoColors.GlassBorder.copy(alpha = 0.55f),
+                            )
                             .echoPressScale(0.97f) {
                                 dismissKeyboard()
                                 onSelectArtist(artist)
                             }
-                            .padding(horizontal = 6.dp, vertical = 8.dp),
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         EchoArtwork(
@@ -2317,7 +2522,7 @@ private fun SearchTabScreen(
                         dismissKeyboard()
                         onMoreClick(item, anchor)
                     },
-                    horizontalPaddingDp = 6,
+                    horizontalPaddingDp = 10,
                 )
             }
 
@@ -2431,8 +2636,11 @@ private fun QuickSearchOverlay(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(44.dp)
-                    .clip(RoundedCornerShape(22.dp))
-                    .background(Color(0x24FFFFFF))
+                    .staticGlass(
+                        shape = RoundedCornerShape(22.dp),
+                        tint = Color(0x26141022),
+                        borderColor = EchoColors.GlassBorder,
+                    )
                     .padding(horizontal = 14.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -2480,18 +2688,23 @@ private fun QuickSearchOverlay(
                 modifier = Modifier
                     .fillMaxWidth()
                     .animateContentSize(EchoMotion.SpatialIntSizeSpring),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 if (selectedFilter == SearchFilter.Artists) {
                     artists.take(5).forEach { artist ->
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
+                                .staticGlass(
+                                    shape = RoundedCornerShape(14.dp),
+                                    tint = Color(0x1C141022),
+                                    borderColor = EchoColors.GlassBorder.copy(alpha = 0.55f),
+                                )
                                 .echoPressScale(0.97f) {
                                     dismissKeyboard()
                                     onSelectArtist(artist)
                                 }
-                                .padding(horizontal = 8.dp, vertical = 8.dp),
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             EchoArtwork(

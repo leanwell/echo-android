@@ -162,4 +162,48 @@ class LyricsMotionTest {
         assertEquals(1.06f, depthFor(lucid, 0, focusFade = true).scale, 1e-4f)
         assertTrue(abs(computeEdgeFade(100f, 0f, 1000f, 0.1f, 0.9f) - 1f) < 1e-3f)
     }
+
+    @Test
+    fun computeInterludeSlots_detectsIntroAndMidSongBreaksRespectingDuetEnds() {
+        val starts = listOf(3000L, 6000L, 14000L, 16500L, 25000L)
+        val ends = listOf(8000L, 8500L, 16000L, 21000L, 29000L)
+
+        val slots = computeInterludeSlots(starts, ends, isPlain = false)
+        assertEquals(2, slots.size)
+        // Intro slot before line 0 (>= 2000ms)
+        assertEquals(0, slots[0].beforeLineIndex)
+        assertEquals(0L, slots[0].startMs)
+        assertEquals(3000L, slots[0].endMs)
+        assertTrue(slots[0].isIntro)
+        // Mid-song slot before line 2: max end is 8500ms, next start is 14000ms (gap 5500ms >= 4500ms)
+        // Line 3->4 gap is 25000 - 21000 = 4000ms (< 4500ms), so omitted.
+        assertEquals(2, slots[1].beforeLineIndex)
+        assertEquals(8500L, slots[1].startMs)
+        assertEquals(14000L, slots[1].endMs)
+        assertFalse(slots[1].isIntro)
+
+        assertTrue(computeInterludeSlots(starts, ends, isPlain = true).isEmpty())
+    }
+
+    @Test
+    fun interludeVisual_handlesActiveFillAndFadeTransitions() {
+        val midSlot = InterludeSlot(beforeLineIndex = 2, startMs = 10_000L, endMs = 20_000L)
+        assertEquals(midSlot, findActiveInterlude(listOf(midSlot), 12_000L))
+        assertNull(findActiveInterlude(listOf(midSlot), 20_000L))
+
+        val early = computeInterludeNoteVisual(midSlot, 10_150.0)
+        assertTrue(early.opacity > 0.1f && early.opacity < 0.9f)
+        assertTrue(early.fillFrac > 0f && early.fillFrac < 0.1f)
+
+        val mid = computeInterludeNoteVisual(midSlot, 15_000.0)
+        assertEquals(1f, mid.opacity, 1e-4f)
+        assertEquals(0.5f, mid.fillFrac, 1e-4f)
+
+        val fadeOut = computeInterludeNoteVisual(midSlot, 20_150.0)
+        assertEquals(1f, fadeOut.fillFrac, 1e-4f)
+        assertEquals(0.5f, fadeOut.opacity, 1e-3f)
+
+        val done = computeInterludeNoteVisual(midSlot, 20_350.0)
+        assertEquals(0f, done.opacity, 1e-4f)
+    }
 }

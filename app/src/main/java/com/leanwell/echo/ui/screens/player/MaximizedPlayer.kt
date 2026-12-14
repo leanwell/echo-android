@@ -232,8 +232,8 @@ fun MaximizedPlayer(
     onSelectLyricsSourceEnum: ((LyricsSource) -> Unit)? = null,
     onDownloadAiModel: (() -> Unit)? = null,
     portraitCoverTransition: CoverTransitionStyle = CoverTransitionStyle.CARD_SWAP,
-    fullBleedCoverTransition: CoverTransitionStyle = CoverTransitionStyle.CARD_SWAP,
-    landscapeCoverTransition: CoverTransitionStyle = CoverTransitionStyle.CARD_SWAP,
+    fullBleedCoverTransition: CoverTransitionStyle = CoverTransitionStyle.CROSSFADE,
+    landscapeCoverTransition: CoverTransitionStyle = CoverTransitionStyle.SLIDE,
 ) {
     val playerState = rememberLiquidState()
     var showVolumeBar by remember { mutableStateOf(false) }

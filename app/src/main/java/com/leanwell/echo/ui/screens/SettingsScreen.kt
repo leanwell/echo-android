@@ -34,6 +34,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -41,8 +42,10 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -70,6 +73,7 @@ import androidx.compose.ui.unit.sp
 import com.leanwell.echo.R
 import com.leanwell.echo.data.FakeData
 import com.leanwell.echo.data.SettingsJsonCodec
+import com.leanwell.echo.data.UpdateCheckState
 import com.leanwell.echo.model.SettingsSection
 import com.leanwell.echo.state.SleepTimerOption
 import com.leanwell.echo.ui.glass.EchoGlassConfigs
@@ -85,6 +89,7 @@ import com.leanwell.echo.ui.theme.EchoColors
 import com.leanwell.echo.ui.theme.EchoTextStyles
 import com.leanwell.echo.ui.theme.EchoTheme
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import uniffi.echo_core.AppSettings
 import uniffi.echo_core.EqPreset
 import uniffi.echo_core.KaraokeDspFallback
@@ -107,12 +112,12 @@ private enum class EchoSettingsTab(val label: String) {
     Equalizer("EQ"),
     Karaoke("Karaoke"),
     Lyrics("Lyrics"),
-    About("About"),
 }
 
 /**
- * Full 8-tab Settings screen matching Echo Windows (`ECHO_ANDROID_PORT_SPEC.md` Section 9.4)
- * while retaining the collapsible Temporary Liquid Glass Tuner card at the top.
+ * 7-tab Settings screen matching Echo Windows (`ECHO_ANDROID_PORT_SPEC.md` Section 9.4)
+ * with a dedicated bottom About & Updates section and the hidden Liquid Glass Tuner
+ * unlocked via tapping the Echo logo 7 times in About.
  */
 @Composable
 fun SettingsScreen(
@@ -122,8 +127,12 @@ fun SettingsScreen(
     onToggleExpand: (String) -> Unit,
     onToggleSetting: (String) -> Unit,
     glassConfigs: EchoGlassConfigs = EchoGlassConfigs(),
+    glassTunerUnlocked: Boolean = false,
+    onGlassTunerUnlockedChange: (Boolean) -> Unit = {},
     onGlassConfigsChange: (EchoGlassConfigs) -> Unit = {},
     onResetGlassTarget: (GlassTarget) -> Unit = {},
+    onResetAllGlass: () -> Unit = {},
+    onShowToast: ((String) -> Unit)? = null,
     modifier: Modifier = Modifier,
     appSettings: AppSettings? = null,
     storageStats: TempStorageStats? = null,
@@ -146,17 +155,31 @@ fun SettingsScreen(
     sleepTimerRemainingMs: Long = 0L,
     onSelectSleepTimer: (SleepTimerOption) -> Unit = {},
     portraitCoverTransition: CoverTransitionStyle = CoverTransitionStyle.CARD_SWAP,
-    fullBleedCoverTransition: CoverTransitionStyle = CoverTransitionStyle.CARD_SWAP,
-    landscapeCoverTransition: CoverTransitionStyle = CoverTransitionStyle.CARD_SWAP,
+    fullBleedCoverTransition: CoverTransitionStyle = CoverTransitionStyle.CROSSFADE,
+    landscapeCoverTransition: CoverTransitionStyle = CoverTransitionStyle.SLIDE,
     onPortraitCoverTransitionChange: (CoverTransitionStyle) -> Unit = {},
     onFullBleedCoverTransitionChange: (CoverTransitionStyle) -> Unit = {},
     onLandscapeCoverTransitionChange: (CoverTransitionStyle) -> Unit = {},
+    currentVersionName: String = "0.1.2",
+    updateCheckState: UpdateCheckState = UpdateCheckState.Idle,
+    autoCheckUpdates: Boolean = true,
+    hideUpdateNotifications: Boolean = false,
+    onCheckForUpdates: (() -> Unit)? = null,
+    onToggleAutoCheckUpdates: ((Boolean) -> Unit)? = null,
+    onToggleHideUpdateNotifications: ((Boolean) -> Unit)? = null,
+    onOpenReleaseUrl: ((String) -> Unit)? = null,
 ) {
     var tunerExpanded by remember { mutableStateOf(false) }
     var selectedTarget by remember { mutableStateOf(GlassTarget.Navbar) }
     var copiedNotice by remember { mutableStateOf(false) }
     var selectedTab by remember { mutableStateOf(EchoSettingsTab.General) }
+    var logoTapCount by remember { mutableIntStateOf(0) }
+    var lastLogoTapMs by remember { mutableLongStateOf(0L) }
+    var logoTapTick by remember { mutableIntStateOf(0) }
     val context = LocalContext.current
+    val scrollState = rememberScrollState()
+    val coroutineScope = rememberCoroutineScope()
+    val haptic = LocalHapticFeedback.current
 
     val effectiveSettings = appSettings ?: remember { SettingsJsonCodec.defaultAppSettings() }
     val updateSettings: (AppSettings) -> Unit = { updated ->
@@ -182,188 +205,240 @@ fun SettingsScreen(
     Column(
         modifier = modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
+            .verticalScroll(scrollState)
             .statusBarsPadding()
             .padding(start = 20.dp, end = 20.dp, top = 56.dp),
     ) {
-        // Temporary Liquid Glass Tuner (preserved until user requests removal)
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .staticGlass(
-                    shape = RoundedCornerShape(18.dp),
-                    tint = Color(0x22141022),
-                    borderColor = EchoColors.GlassBorder,
-                )
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onClick = { tunerExpanded = !tunerExpanded },
-                    ),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = "Liquid Glass Tuner (Temp)",
-                    style = EchoTextStyles.SectionTitle.copy(fontSize = 14.sp),
-                )
-                Text(
-                    text = if (tunerExpanded) "Hide" else "Show",
-                    style = EchoTextStyles.SettingsItem,
-                    color = EchoColors.TextSecondary,
-                )
-            }
-
-            AnimatedVisibility(visible = tunerExpanded) {
-                Column(modifier = Modifier.padding(top = 10.dp)) {
+        // Liquid Glass Tuner easter egg (unlocked via 7 taps on the Echo logo in About)
+        AnimatedVisibility(visible = glassTunerUnlocked) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .staticGlass(
+                            shape = RoundedCornerShape(18.dp),
+                            tint = Color(0x22141022),
+                            borderColor = EchoColors.GlassBorder,
+                        )
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClick = { tunerExpanded = !tunerExpanded },
+                            ),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        GlassTarget.entries.forEach { target ->
-                            val isSelected = target == selectedTarget
-                            Box(
+                        Text(
+                            text = "Liquid Glass Tuner",
+                            style = EchoTextStyles.SectionTitle.copy(fontSize = 14.sp),
+                        )
+                        Text(
+                            text = if (tunerExpanded) "Hide" else "Show",
+                            style = EchoTextStyles.SettingsItem,
+                            color = EchoColors.TextSecondary,
+                        )
+                    }
+
+                    AnimatedVisibility(visible = tunerExpanded) {
+                        Column(modifier = Modifier.padding(top = 10.dp)) {
+                            Row(
                                 modifier = Modifier
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .background(if (isSelected) EchoColors.EchoPurple else Color(0x22FFFFFF))
-                                    .clickable { selectedTarget = target }
-                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                Text(
-                                    text = target.label,
-                                    style = EchoTextStyles.SettingsItem.copy(fontSize = 11.sp),
-                                )
+                                GlassTarget.entries.forEach { target ->
+                                    val isSelected = target == selectedTarget
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .background(if (isSelected) EchoColors.EchoPurple else Color(0x22FFFFFF))
+                                            .clickable { selectedTarget = target }
+                                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                                    ) {
+                                        Text(
+                                            text = target.label,
+                                            style = EchoTextStyles.SettingsItem.copy(fontSize = 11.sp),
+                                        )
+                                    }
+                                }
+                            }
+
+                            Spacer(modifier = Modifier.height(10.dp))
+
+                            GlassSliderRow(
+                                label = "Frost (dp)",
+                                valueText = String.format(Locale.US, "%.1f dp", params.frostDp),
+                                value = params.frostDp,
+                                valueRange = 0f..30f,
+                                onValueChange = {
+                                    onGlassConfigsChange(glassConfigs.updateTarget(selectedTarget, params.copy(frostDp = it)))
+                                },
+                            )
+                            GlassSliderRow(
+                                label = "Refraction",
+                                valueText = String.format(Locale.US, "%.2f", params.refraction),
+                                value = params.refraction,
+                                valueRange = 0f..1f,
+                                onValueChange = {
+                                    onGlassConfigsChange(glassConfigs.updateTarget(selectedTarget, params.copy(refraction = it)))
+                                },
+                            )
+                            GlassSliderRow(
+                                label = "Curve",
+                                valueText = String.format(Locale.US, "%.2f", params.curve),
+                                value = params.curve,
+                                valueRange = 0f..1f,
+                                onValueChange = {
+                                    onGlassConfigsChange(glassConfigs.updateTarget(selectedTarget, params.copy(curve = it)))
+                                },
+                            )
+                            GlassSliderRow(
+                                label = "Edge",
+                                valueText = String.format(Locale.US, "%.2f", params.edge),
+                                value = params.edge,
+                                valueRange = 0f..0.5f,
+                                onValueChange = {
+                                    onGlassConfigsChange(glassConfigs.updateTarget(selectedTarget, params.copy(edge = it)))
+                                },
+                            )
+                            GlassSliderRow(
+                                label = "Dispersion",
+                                valueText = String.format(Locale.US, "%.2f", params.dispersion),
+                                value = params.dispersion,
+                                valueRange = 0f..1f,
+                                onValueChange = {
+                                    onGlassConfigsChange(glassConfigs.updateTarget(selectedTarget, params.copy(dispersion = it)))
+                                },
+                            )
+                            GlassSliderRow(
+                                label = "Saturation",
+                                valueText = String.format(Locale.US, "%.2f", params.saturation),
+                                value = params.saturation,
+                                valueRange = 0f..2.5f,
+                                onValueChange = {
+                                    onGlassConfigsChange(glassConfigs.updateTarget(selectedTarget, params.copy(saturation = it)))
+                                },
+                            )
+                            GlassSliderRow(
+                                label = "Contrast",
+                                valueText = String.format(Locale.US, "%.2f", params.contrast),
+                                value = params.contrast,
+                                valueRange = 0f..2.5f,
+                                onValueChange = {
+                                    onGlassConfigsChange(glassConfigs.updateTarget(selectedTarget, params.copy(contrast = it)))
+                                },
+                            )
+                            GlassSliderRow(
+                                label = "Tint Alpha",
+                                valueText = String.format(Locale.US, "%.2f", params.tintAlpha),
+                                value = params.tintAlpha,
+                                valueRange = 0f..0.6f,
+                                onValueChange = {
+                                    onGlassConfigsChange(glassConfigs.updateTarget(selectedTarget, params.copy(tintAlpha = it)))
+                                },
+                            )
+
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(36.dp)
+                                        .clip(RoundedCornerShape(18.dp))
+                                        .background(EchoColors.EchoPurple)
+                                        .clickable {
+                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                            cm.setPrimaryClip(
+                                                ClipData.newPlainText(
+                                                    "Echo Liquid Glass Config",
+                                                    "${selectedTarget.label}: ${params.toCopyableSummary()}",
+                                                ),
+                                            )
+                                            copiedNotice = true
+                                        },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = if (copiedNotice) "Copied!" else "Copy ${selectedTarget.label}",
+                                        style = EchoTextStyles.SettingsItem.copy(fontSize = 12.sp),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .height(36.dp)
+                                        .clip(RoundedCornerShape(18.dp))
+                                        .background(Color(0x26FFFFFF))
+                                        .clickable { onResetGlassTarget(selectedTarget) }
+                                        .padding(horizontal = 14.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = "Reset",
+                                        style = EchoTextStyles.SettingsItem.copy(fontSize = 12.sp),
+                                    )
+                                }
+                            }
+
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(34.dp)
+                                        .clip(RoundedCornerShape(17.dp))
+                                        .background(Color(0x1EFFFFFF))
+                                        .clickable {
+                                            onResetAllGlass()
+                                            onShowToast?.invoke("Reset all Liquid Glass values")
+                                        },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = "Reset All",
+                                        style = EchoTextStyles.SettingsItem.copy(fontSize = 11.sp),
+                                        color = EchoColors.TextSecondary,
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(34.dp)
+                                        .clip(RoundedCornerShape(17.dp))
+                                        .background(Color(0x1EFFFFFF))
+                                        .clickable {
+                                            tunerExpanded = false
+                                            onGlassTunerUnlockedChange(false)
+                                            onShowToast?.invoke("Liquid Glass Tuner hidden (tuned values kept)")
+                                        },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = "Hide Tuner",
+                                        style = EchoTextStyles.SettingsItem.copy(fontSize = 11.sp),
+                                        color = EchoColors.TextSecondary,
+                                    )
+                                }
                             }
                         }
                     }
-
-                    Spacer(modifier = Modifier.height(10.dp))
-
-                    GlassSliderRow(
-                        label = "Frost (dp)",
-                        valueText = String.format(Locale.US, "%.1f dp", params.frostDp),
-                        value = params.frostDp,
-                        valueRange = 0f..30f,
-                        onValueChange = {
-                            onGlassConfigsChange(glassConfigs.updateTarget(selectedTarget, params.copy(frostDp = it)))
-                        },
-                    )
-                    GlassSliderRow(
-                        label = "Refraction",
-                        valueText = String.format(Locale.US, "%.2f", params.refraction),
-                        value = params.refraction,
-                        valueRange = 0f..1f,
-                        onValueChange = {
-                            onGlassConfigsChange(glassConfigs.updateTarget(selectedTarget, params.copy(refraction = it)))
-                        },
-                    )
-                    GlassSliderRow(
-                        label = "Curve",
-                        valueText = String.format(Locale.US, "%.2f", params.curve),
-                        value = params.curve,
-                        valueRange = 0f..1f,
-                        onValueChange = {
-                            onGlassConfigsChange(glassConfigs.updateTarget(selectedTarget, params.copy(curve = it)))
-                        },
-                    )
-                    GlassSliderRow(
-                        label = "Edge",
-                        valueText = String.format(Locale.US, "%.2f", params.edge),
-                        value = params.edge,
-                        valueRange = 0f..0.5f,
-                        onValueChange = {
-                            onGlassConfigsChange(glassConfigs.updateTarget(selectedTarget, params.copy(edge = it)))
-                        },
-                    )
-                    GlassSliderRow(
-                        label = "Dispersion",
-                        valueText = String.format(Locale.US, "%.2f", params.dispersion),
-                        value = params.dispersion,
-                        valueRange = 0f..1f,
-                        onValueChange = {
-                            onGlassConfigsChange(glassConfigs.updateTarget(selectedTarget, params.copy(dispersion = it)))
-                        },
-                    )
-                    GlassSliderRow(
-                        label = "Saturation",
-                        valueText = String.format(Locale.US, "%.2f", params.saturation),
-                        value = params.saturation,
-                        valueRange = 0f..2.5f,
-                        onValueChange = {
-                            onGlassConfigsChange(glassConfigs.updateTarget(selectedTarget, params.copy(saturation = it)))
-                        },
-                    )
-                    GlassSliderRow(
-                        label = "Contrast",
-                        valueText = String.format(Locale.US, "%.2f", params.contrast),
-                        value = params.contrast,
-                        valueRange = 0f..2.5f,
-                        onValueChange = {
-                            onGlassConfigsChange(glassConfigs.updateTarget(selectedTarget, params.copy(contrast = it)))
-                        },
-                    )
-                    GlassSliderRow(
-                        label = "Tint Alpha",
-                        valueText = String.format(Locale.US, "%.2f", params.tintAlpha),
-                        value = params.tintAlpha,
-                        valueRange = 0f..0.6f,
-                        onValueChange = {
-                            onGlassConfigsChange(glassConfigs.updateTarget(selectedTarget, params.copy(tintAlpha = it)))
-                        },
-                    )
-
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(36.dp)
-                                .clip(RoundedCornerShape(18.dp))
-                                .background(EchoColors.EchoPurple)
-                                .clickable {
-                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                    cm.setPrimaryClip(
-                                        ClipData.newPlainText(
-                                            "Echo Liquid Glass Config",
-                                            "${selectedTarget.label}: ${params.toCopyableSummary()}",
-                                        ),
-                                    )
-                                    copiedNotice = true
-                                },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = if (copiedNotice) "Copied!" else "Copy ${selectedTarget.label}",
-                                style = EchoTextStyles.SettingsItem,
-                            )
-                        }
-                        Box(
-                            modifier = Modifier
-                                .height(36.dp)
-                                .clip(RoundedCornerShape(18.dp))
-                                .background(Color(0x26FFFFFF))
-                                .clickable { onResetGlassTarget(selectedTarget) }
-                                .padding(horizontal = 18.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(text = "Reset", style = EchoTextStyles.SettingsItem)
-                        }
-                    }
                 }
+                Spacer(modifier = Modifier.height(16.dp))
             }
         }
-
-        Spacer(modifier = Modifier.height(16.dp))
 
         // Header strip + master shader toggle (mirrors Echo Windows Settings top bar)
         Row(
@@ -404,7 +479,7 @@ fun SettingsScreen(
 
         Spacer(modifier = Modifier.height(12.dp))
 
-        // 9-Tab Horizontal Pill Selector
+        // 7-Tab Horizontal Pill Selector
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -500,13 +575,12 @@ fun SettingsScreen(
                     onUpdate = updateSettings,
                     onRefreshLyrics = onRefreshLyrics,
                 )
-                EchoSettingsTab.About -> AboutTabContent(onQuitApp = onQuitApp)
             }
         }
 
         Spacer(modifier = Modifier.height(14.dp))
 
-        // Bottom Import / Export / Reset Bar (hidden Reset on About)
+        // Import / Export / Reset Bar
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -540,18 +614,97 @@ fun SettingsScreen(
                     onExportJson?.invoke("Settings copied to clipboard")
                 },
             )
-            if (selectedTab != EchoSettingsTab.About) {
-                SettingsActionButton(
-                    label = "Reset ${selectedTab.label}",
-                    modifier = Modifier.weight(1.2f),
-                    accent = true,
-                    onClick = {
-                        val reset = resetTabSettings(selectedTab, effectiveSettings)
-                        updateSettings(reset)
-                        onResetSettings?.invoke("Reset ${selectedTab.label} defaults")
-                    },
+            SettingsActionButton(
+                label = "Reset ${selectedTab.label}",
+                modifier = Modifier.weight(1.2f),
+                accent = true,
+                onClick = {
+                    val reset = resetTabSettings(selectedTab, effectiveSettings)
+                    updateSettings(reset)
+                    onResetSettings?.invoke("Reset ${selectedTab.label} defaults")
+                },
+            )
+        }
+
+        Spacer(modifier = Modifier.height(18.dp))
+
+        // Dedicated Bottom About & Updates Section
+        val showAboutBadge = updateCheckState is UpdateCheckState.Available && !hideUpdateNotifications
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .staticGlass(
+                    shape = RoundedCornerShape(20.dp),
+                    tint = Color(0x1E141022),
+                    borderColor = EchoColors.GlassBorder,
                 )
+                .padding(horizontal = 16.dp, vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = "About",
+                    style = EchoTextStyles.SectionTitle.copy(fontSize = 18.sp),
+                    color = EchoColors.White,
+                )
+                if (showAboutBadge) {
+                    Box(
+                        modifier = Modifier
+                            .size(7.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFF9D7BFF)),
+                    )
+                }
             }
+            AboutTabContent(
+                onQuitApp = onQuitApp,
+                logoTapTick = logoTapTick,
+                currentVersionName = currentVersionName,
+                updateCheckState = updateCheckState,
+                autoCheckUpdates = autoCheckUpdates,
+                hideUpdateNotifications = hideUpdateNotifications,
+                onCheckForUpdates = onCheckForUpdates,
+                onToggleAutoCheckUpdates = onToggleAutoCheckUpdates,
+                onToggleHideUpdateNotifications = onToggleHideUpdateNotifications,
+                onOpenReleaseUrl = onOpenReleaseUrl,
+                onEchoLogoTap = {
+                    logoTapTick += 1
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    val now = System.currentTimeMillis()
+                    val nextCount = if (now - lastLogoTapMs > 2500L) 1 else logoTapCount + 1
+                    lastLogoTapMs = now
+                    logoTapCount = nextCount
+                    if (!glassTunerUnlocked) {
+                        when {
+                            nextCount in 4..6 -> {
+                                val remaining = 7 - nextCount
+                                val noun = if (remaining == 1) "tap" else "taps"
+                                onShowToast?.invoke("$remaining more $noun to unlock Glass Tuner")
+                            }
+                            nextCount >= 7 -> {
+                                logoTapCount = 0
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                onGlassTunerUnlockedChange(true)
+                                tunerExpanded = true
+                                onShowToast?.invoke("Liquid Glass Tuner unlocked!")
+                                coroutineScope.launch {
+                                    scrollState.animateScrollTo(0)
+                                }
+                            }
+                        }
+                    } else if (nextCount >= 7) {
+                        logoTapCount = 0
+                        tunerExpanded = true
+                        onShowToast?.invoke("Liquid Glass Tuner is already unlocked")
+                        coroutineScope.launch {
+                            scrollState.animateScrollTo(0)
+                        }
+                    }
+                },
+            )
         }
 
         Spacer(modifier = Modifier.height(128.dp))
@@ -802,11 +955,19 @@ private fun MotionTabContent(
     settings: AppSettings,
     onUpdate: (AppSettings) -> Unit,
     portraitCoverTransition: CoverTransitionStyle = CoverTransitionStyle.CARD_SWAP,
-    fullBleedCoverTransition: CoverTransitionStyle = CoverTransitionStyle.CARD_SWAP,
-    landscapeCoverTransition: CoverTransitionStyle = CoverTransitionStyle.CARD_SWAP,
+    fullBleedCoverTransition: CoverTransitionStyle = CoverTransitionStyle.CROSSFADE,
+    landscapeCoverTransition: CoverTransitionStyle = CoverTransitionStyle.SLIDE,
     onPortraitCoverTransitionChange: (CoverTransitionStyle) -> Unit = {},
     onFullBleedCoverTransitionChange: (CoverTransitionStyle) -> Unit = {},
     onLandscapeCoverTransitionChange: (CoverTransitionStyle) -> Unit = {},
+    currentVersionName: String = "0.1.2",
+    updateCheckState: UpdateCheckState = UpdateCheckState.Idle,
+    autoCheckUpdates: Boolean = true,
+    hideUpdateNotifications: Boolean = false,
+    onCheckForUpdates: (() -> Unit)? = null,
+    onToggleAutoCheckUpdates: ((Boolean) -> Unit)? = null,
+    onToggleHideUpdateNotifications: ((Boolean) -> Unit)? = null,
+    onOpenReleaseUrl: ((String) -> Unit)? = null,
 ) {
     val mo = settings.motionSettings
     val sh = settings.shaderSettings
@@ -952,7 +1113,7 @@ private fun AudioTabContent(
     sleepTimerRemainingMs: Long = 0L,
     onSelectSleepTimer: (SleepTimerOption) -> Unit = {},
     portraitCoverTransition: CoverTransitionStyle = CoverTransitionStyle.CARD_SWAP,
-    landscapeCoverTransition: CoverTransitionStyle = CoverTransitionStyle.CARD_SWAP,
+    landscapeCoverTransition: CoverTransitionStyle = CoverTransitionStyle.SLIDE,
     onPortraitCoverTransitionChange: (CoverTransitionStyle) -> Unit = {},
     onLandscapeCoverTransitionChange: (CoverTransitionStyle) -> Unit = {},
 ) {
@@ -1633,17 +1794,57 @@ private fun LyricsTabContent(
 @Composable
 private fun AboutTabContent(
     onQuitApp: (() -> Unit)? = null,
+    logoTapTick: Int = 0,
+    currentVersionName: String = "0.1.2",
+    updateCheckState: UpdateCheckState = UpdateCheckState.Idle,
+    autoCheckUpdates: Boolean = true,
+    hideUpdateNotifications: Boolean = false,
+    onCheckForUpdates: (() -> Unit)? = null,
+    onToggleAutoCheckUpdates: ((Boolean) -> Unit)? = null,
+    onToggleHideUpdateNotifications: ((Boolean) -> Unit)? = null,
+    onOpenReleaseUrl: ((String) -> Unit)? = null,
+    onEchoLogoTap: () -> Unit = {},
 ) {
+    var logoPressedPulse by remember { mutableStateOf(false) }
+    LaunchedEffect(logoTapTick) {
+        if (logoTapTick > 0) {
+            logoPressedPulse = true
+            delay(110L)
+            logoPressedPulse = false
+        }
+    }
+    val logoScale by animateFloatAsState(
+        targetValue = if (logoPressedPulse) 0.86f else 1f,
+        animationSpec = EchoMotion.PressSpring,
+        label = "aboutLogoTapScale",
+    )
+
     Row(
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(14.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Image(
-            painter = painterResource(R.drawable.ic_echo_logo),
-            contentDescription = "Echo",
-            colorFilter = ColorFilter.tint(EchoColors.White),
-            modifier = Modifier.size(34.dp),
-        )
+        Box(
+            modifier = Modifier
+                .size(48.dp)
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onEchoLogoTap,
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            Image(
+                painter = painterResource(R.drawable.ic_echo_logo),
+                contentDescription = "Echo",
+                colorFilter = ColorFilter.tint(EchoColors.White),
+                modifier = Modifier
+                    .size(34.dp)
+                    .graphicsLayer {
+                        scaleX = logoScale
+                        scaleY = logoScale
+                    },
+            )
+        }
         Column {
             Text(
                 text = "Echo Android",
@@ -1651,9 +1852,81 @@ private fun AboutTabContent(
                 color = EchoColors.White,
             )
             Text(
-                text = "v0.1.2 (Parity Baseline)  •  leanwell © 2026",
+                text = "v$currentVersionName  •  leanwell © 2026",
                 style = EchoTextStyles.SettingsItem.copy(fontSize = 11.sp),
                 color = EchoColors.TextSecondary,
+            )
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color(0x16FFFFFF))
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            text = "Updates",
+            style = EchoTextStyles.SettingsItem.copy(fontWeight = FontWeight.SemiBold, fontSize = 12.sp),
+            color = EchoColors.White,
+        )
+        val updateStatusText = when (updateCheckState) {
+            UpdateCheckState.Idle -> "Check GitHub for the latest Echo Android release."
+            UpdateCheckState.Checking -> "Checking GitHub releases..."
+            is UpdateCheckState.Available -> "Update available: ${updateCheckState.info.tag} (current v$currentVersionName)"
+            is UpdateCheckState.UpToDate -> "Echo is up to date (v${updateCheckState.currentVersion})"
+            is UpdateCheckState.Error -> "Update check failed: ${updateCheckState.message}"
+        }
+        Text(
+            text = updateStatusText,
+            style = EchoTextStyles.SettingsItem.copy(fontSize = 11.sp, lineHeight = 16.sp),
+            color = if (updateCheckState is UpdateCheckState.Available) EchoColors.White else EchoColors.TextSecondary,
+        )
+        if (updateCheckState is UpdateCheckState.Available) {
+            if (updateCheckState.info.notes.isNotBlank()) {
+                Text(
+                    text = updateCheckState.info.notes,
+                    style = EchoTextStyles.SettingsItem.copy(fontSize = 11.sp, lineHeight = 15.sp),
+                    color = EchoColors.TextSecondary,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (onOpenReleaseUrl != null) {
+                SettingsActionButton(
+                    label = "Download / View ${updateCheckState.info.tag}",
+                    accent = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = { onOpenReleaseUrl(updateCheckState.info.downloadUrl) },
+                )
+            }
+        }
+        if (onCheckForUpdates != null) {
+            SettingsActionButton(
+                label = if (updateCheckState is UpdateCheckState.Checking) "Checking..." else "Check for Updates",
+                modifier = Modifier.fillMaxWidth(),
+                onClick = {
+                    if (updateCheckState !is UpdateCheckState.Checking) {
+                        onCheckForUpdates()
+                    }
+                },
+            )
+        }
+        if (onToggleAutoCheckUpdates != null) {
+            EchoCheckboxRow(
+                label = "Auto-check for updates on app open",
+                checked = autoCheckUpdates,
+                onToggle = { onToggleAutoCheckUpdates(!autoCheckUpdates) },
+            )
+        }
+        if (onToggleHideUpdateNotifications != null) {
+            EchoCheckboxRow(
+                label = "Hide update notifications",
+                subtitle = "Hides navbar badge and startup update toast",
+                checked = hideUpdateNotifications,
+                onToggle = { onToggleHideUpdateNotifications(!hideUpdateNotifications) },
             )
         }
     }
@@ -1672,7 +1945,7 @@ private fun AboutTabContent(
             color = EchoColors.White,
         )
         Text(
-            text = "GNU General Public License v3.0 (GPL-3.0) — github.com/leanwell/echo-windows",
+            text = "GNU General Public License v3.0 (GPL-3.0) — github.com/leanwell/echo-android",
             style = EchoTextStyles.SettingsItem.copy(fontSize = 11.sp),
             color = EchoColors.TextSecondary,
         )
@@ -1692,7 +1965,7 @@ private fun AboutTabContent(
             color = EchoColors.White,
         )
         Text(
-            text = "Pure Kotlin + Jetpack Compose + fletchmckee/liquid • Rust Core via UniFFI • RustyPipe • BetterLyrics Unison & API • LRCLIB • NetEase • Apple Music Motion Artwork",
+            text = "Pure Kotlin + Jetpack Compose + fletchmckee/liquid • Rust Core via UniFFI • RustyPipe • BetterLyrics Unison & API • LRCLIB • NetEase • Boidu Artwork (artwork.boidu.dev)",
             style = EchoTextStyles.SettingsItem.copy(fontSize = 11.sp, lineHeight = 16.sp),
             color = EchoColors.TextSecondary,
         )
@@ -1756,7 +2029,6 @@ private fun resetTabSettings(tab: EchoSettingsTab, cur: AppSettings): AppSetting
         EchoSettingsTab.Equalizer -> cur.copy(eqSettings = def.eqSettings)
         EchoSettingsTab.Karaoke -> cur.copy(karaokeSettings = def.karaokeSettings)
         EchoSettingsTab.Lyrics -> cur.copy(lyricsSettings = def.lyricsSettings)
-        EchoSettingsTab.About -> cur
     }
 }
 
@@ -2088,6 +2360,60 @@ private fun SeekbarHuePickerRow(
                     .background(rgbaUIntToColor(hueDegToRgbaUInt(displayedFrac * 360f)))
                     .border(2.dp, EchoColors.White, CircleShape),
             )
+        }
+    }
+}
+
+@Composable
+private fun EchoCheckboxRow(
+    label: String,
+    checked: Boolean,
+    onToggle: () -> Unit,
+    subtitle: String? = null,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onToggle)
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(20.dp)
+                .clip(RoundedCornerShape(6.dp))
+                .background(if (checked) EchoColors.EchoPurple else Color(0x1AFFFFFF))
+                .border(
+                    width = 1.dp,
+                    color = if (checked) EchoColors.EchoPurple else EchoColors.GlassBorder,
+                    shape = RoundedCornerShape(6.dp),
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (checked) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_check),
+                    contentDescription = null,
+                    tint = EchoColors.White,
+                    modifier = Modifier.size(13.dp),
+                )
+            }
+        }
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = label,
+                style = EchoTextStyles.SettingsItem.copy(fontSize = 12.sp),
+                color = EchoColors.White,
+            )
+            if (subtitle != null) {
+                Text(
+                    text = subtitle,
+                    style = EchoTextStyles.SettingsItem.copy(fontSize = 10.sp),
+                    color = EchoColors.TextSecondary,
+                )
+            }
         }
     }
 }

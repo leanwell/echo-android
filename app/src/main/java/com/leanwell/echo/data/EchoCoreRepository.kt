@@ -207,6 +207,10 @@ class EchoCoreRepository(
         core.setFocusDuckGain(gain)
     }
 
+    fun setAudioOutputDevice(deviceId: Int) {
+        core.setAudioOutputDevice(deviceId)
+    }
+
     fun dismissErrorBanner() {
         _errorBanner.value = null
     }

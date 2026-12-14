@@ -15,6 +15,8 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -46,6 +48,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -111,6 +114,7 @@ fun EchoBottomNav(
     shadersEnabled: Boolean,
     onSelectTab: (NavTab) -> Unit,
     isLandscape: Boolean = false,
+    showSettingsUpdateBadge: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val navShape = RoundedCornerShape(35.dp)
@@ -147,7 +151,10 @@ fun EchoBottomNav(
                     .echoPressScale(0.92f) { onSelectTab(currentTab) },
                 contentAlignment = Alignment.Center,
             ) {
-                NavItemContent(spec = active)
+                NavItemContent(
+                    spec = active,
+                    showBadge = showSettingsUpdateBadge && active.tab == NavTab.Settings,
+                )
             }
         } else {
             ExpandedEchoBottomNav(
@@ -157,6 +164,7 @@ fun EchoBottomNav(
                 indicatorShape = indicatorShape,
                 shadersEnabled = shadersEnabled,
                 isLandscape = isLandscape,
+                showSettingsUpdateBadge = showSettingsUpdateBadge,
                 onSelectTab = onSelectTab,
             )
         }
@@ -171,6 +179,7 @@ private fun ExpandedEchoBottomNav(
     indicatorShape: RoundedCornerShape,
     shadersEnabled: Boolean,
     isLandscape: Boolean,
+    showSettingsUpdateBadge: Boolean,
     onSelectTab: (NavTab) -> Unit,
 ) {
     val navScale = if (isLandscape) 1.25f else 1f
@@ -395,7 +404,10 @@ private fun ExpandedEchoBottomNav(
                             },
                         contentAlignment = Alignment.Center,
                     ) {
-                        NavItemContent(spec = spec)
+                        NavItemContent(
+                            spec = spec,
+                            showBadge = showSettingsUpdateBadge && spec.tab == NavTab.Settings,
+                        )
                     }
                 }
             }
@@ -445,7 +457,11 @@ private fun ExpandedEchoBottomNav(
                     animationSpec = tween(durationMillis = 110),
                     label = "navLensIcon",
                 ) { idx ->
-                    NavItemContent(spec = navTabSpecs[idx])
+                    val hoveredSpec = navTabSpecs[idx]
+                    NavItemContent(
+                        spec = hoveredSpec,
+                        showBadge = showSettingsUpdateBadge && hoveredSpec.tab == NavTab.Settings,
+                    )
                 }
             }
         }
@@ -453,7 +469,10 @@ private fun ExpandedEchoBottomNav(
 }
 
 @Composable
-private fun NavItemContent(spec: NavTabSpec) {
+private fun NavItemContent(
+    spec: NavTabSpec,
+    showBadge: Boolean = false,
+) {
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
@@ -468,6 +487,17 @@ private fun NavItemContent(spec: NavTabSpec) {
                 tint = EchoColors.White,
                 modifier = Modifier.size(spec.iconSizeDp.dp),
             )
+            if (showBadge) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .offset(x = (-1).dp, y = 1.dp)
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xFF9D7BFF))
+                        .border(1.5.dp, Color(0xE6100D1A), CircleShape),
+                )
+            }
         }
         Spacer(modifier = Modifier.height(1.dp))
         Text(

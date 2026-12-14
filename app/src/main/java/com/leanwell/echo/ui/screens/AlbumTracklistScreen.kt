@@ -7,6 +7,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -27,8 +28,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -37,8 +40,11 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -47,6 +53,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import com.leanwell.echo.R
 import com.leanwell.echo.data.FakeData
 import com.leanwell.echo.model.Album
@@ -91,10 +98,15 @@ fun AlbumTracklistScreen(
     downloadedTrackIds: Set<String> = emptySet(),
     onCancelDownload: (String) -> Unit = {},
     onDownloadAllClick: (() -> Unit)? = null,
+    onMoveDownloadTrack: ((Int, Int) -> Unit)? = null,
+    hasCustomDownloadsOrder: Boolean = false,
+    onResetDownloadsOrder: (() -> Unit)? = null,
+    onDeleteAllDownloads: (() -> Unit)? = null,
 ) {
     val detailState = rememberLiquidState()
     val haptics = LocalHapticFeedback.current
     var showPlayQueueModal by remember { mutableStateOf(false) }
+    var showDownloadsOptionsModal by remember { mutableStateOf(false) }
     var offlineOnlyFilter by remember(album.id) { mutableStateOf(false) }
     val displayedTracks = remember(album.tracks, offlineOnlyFilter, downloadedTrackIds) {
         if (offlineOnlyFilter) {
@@ -252,7 +264,25 @@ fun AlbumTracklistScreen(
                 Spacer(modifier = Modifier.width(16.dp))
 
                 if (album.id == DOWNLOADS_ALBUM_ID) {
-                    Spacer(modifier = Modifier.size(40.dp))
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .echoLiquid(
+                                state = detailState,
+                                target = GlassTarget.ButtonBg,
+                                shape = CircleShape,
+                                enabled = shadersEnabled,
+                            )
+                            .echoPressScale(0.90f) { showDownloadsOptionsModal = true },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_more_horiz),
+                            contentDescription = "Downloads options",
+                            tint = EchoColors.White,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
                 } else {
                     Box(
                         modifier = Modifier
@@ -347,13 +377,41 @@ fun AlbumTracklistScreen(
                         modifier = Modifier.padding(vertical = 12.dp),
                     )
                 } else {
+                    val isDownloads = album.id == DOWNLOADS_ALBUM_ID
+                    var draggedTrackId by remember(album.id) { mutableStateOf<String?>(null) }
+                    var dragOffsetY by remember(album.id) { mutableFloatStateOf(0f) }
+                    val rowStepPx = with(LocalDensity.current) { 49.dp.toPx() }
+                    val currentDisplayedCount by rememberUpdatedState(displayedTracks.size)
+
                     displayedTracks.forEachIndexed { idx, track ->
                         val activeProgress = downloadingProgress[track.id]
                         val isDownloaded = track.id in downloadedTrackIds
+                        val canDragDownload = isDownloads &&
+                            activeProgress == null &&
+                            onMoveDownloadTrack != null &&
+                            !offlineOnlyFilter
+                        val isDragging = isDownloads && draggedTrackId == track.id
+                        val currentIdx by rememberUpdatedState(idx)
+
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(49.dp)
+                                .zIndex(if (isDragging) 1f else 0f)
+                                .graphicsLayer {
+                                    translationY = if (isDragging) dragOffsetY else 0f
+                                    scaleX = if (isDragging) 1.02f else 1f
+                                    scaleY = if (isDragging) 1.02f else 1f
+                                }
+                                .then(
+                                    if (isDragging) {
+                                        Modifier
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(Color(0x2AFFFFFF))
+                                    } else {
+                                        Modifier
+                                    },
+                                )
                                 .clickable { onTrackClick(track) },
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
@@ -406,7 +464,7 @@ fun AlbumTracklistScreen(
                                     )
                                 }
                             } else {
-                                if (isDownloaded && album.id != DOWNLOADS_ALBUM_ID) {
+                                if (isDownloaded && !isDownloads) {
                                     Icon(
                                         painter = painterResource(R.drawable.ic_ctx_download),
                                         contentDescription = "Downloaded",
@@ -429,6 +487,58 @@ fun AlbumTracklistScreen(
                                         tint = EchoColors.White.copy(alpha = 0.82f),
                                         modifier = Modifier.size(16.dp),
                                     )
+                                }
+                                if (canDragDownload) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(width = 32.dp, height = 44.dp)
+                                            .pointerInput(track.id) {
+                                                detectVerticalDragGestures(
+                                                    onDragStart = {
+                                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                        draggedTrackId = track.id
+                                                        dragOffsetY = 0f
+                                                    },
+                                                    onDragEnd = {
+                                                        draggedTrackId = null
+                                                        dragOffsetY = 0f
+                                                    },
+                                                    onDragCancel = {
+                                                        draggedTrackId = null
+                                                        dragOffsetY = 0f
+                                                    },
+                                                    onVerticalDrag = { change, dragAmount ->
+                                                        change.consume()
+                                                        dragOffsetY += dragAmount
+                                                        val cur = currentIdx
+                                                        val maxIdx = currentDisplayedCount - 1
+                                                        if (dragOffsetY > rowStepPx * 0.5f && cur < maxIdx) {
+                                                            onMoveDownloadTrack?.invoke(cur, cur + 1)
+                                                            dragOffsetY -= rowStepPx
+                                                        } else if (dragOffsetY < -rowStepPx * 0.5f && cur > 0) {
+                                                            onMoveDownloadTrack?.invoke(cur, cur - 1)
+                                                            dragOffsetY += rowStepPx
+                                                        }
+                                                    },
+                                                )
+                                            },
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Column(
+                                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                        ) {
+                                            repeat(3) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .width(14.dp)
+                                                        .height(1.8.dp)
+                                                        .clip(RoundedCornerShape(1.dp))
+                                                        .background(EchoColors.White.copy(alpha = 0.65f)),
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -459,6 +569,158 @@ fun AlbumTracklistScreen(
                 },
                 onDismiss = { showPlayQueueModal = false },
             )
+        }
+
+        if (showDownloadsOptionsModal) {
+            DownloadsOptionsModal(
+                liquidState = detailState,
+                trackCount = album.tracks.size,
+                hasDownloadedTracks = downloadedTrackIds.isNotEmpty(),
+                hasCustomOrder = hasCustomDownloadsOrder,
+                shadersEnabled = shadersEnabled,
+                onShufflePlay = {
+                    onShufflePlay()
+                    showDownloadsOptionsModal = false
+                },
+                onPlayNext = {
+                    onPlayAllNext()
+                    showDownloadsOptionsModal = false
+                },
+                onAddAllToQueue = {
+                    onAddAllToQueue()
+                    showDownloadsOptionsModal = false
+                },
+                onResetOrder = onResetDownloadsOrder?.let { cb ->
+                    {
+                        cb()
+                        showDownloadsOptionsModal = false
+                    }
+                },
+                onDeleteAll = onDeleteAllDownloads?.let { cb ->
+                    {
+                        cb()
+                        showDownloadsOptionsModal = false
+                    }
+                },
+                onDismiss = { showDownloadsOptionsModal = false },
+            )
+        }
+    }
+}
+
+private data class DownloadsModalAction(
+    val label: String,
+    val iconRes: Int,
+    val tint: Color = EchoColors.White,
+    val onClick: () -> Unit,
+)
+
+@Composable
+private fun DownloadsOptionsModal(
+    liquidState: io.github.fletchmckee.liquid.LiquidState,
+    trackCount: Int,
+    hasDownloadedTracks: Boolean,
+    hasCustomOrder: Boolean,
+    shadersEnabled: Boolean,
+    onShufflePlay: () -> Unit,
+    onPlayNext: () -> Unit,
+    onAddAllToQueue: () -> Unit,
+    onResetOrder: (() -> Unit)?,
+    onDeleteAll: (() -> Unit)?,
+    onDismiss: () -> Unit,
+) {
+    val shape = RoundedCornerShape(24.dp)
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onDismiss,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            modifier = Modifier
+                .width(264.dp)
+                .echoLiquid(
+                    state = liquidState,
+                    target = GlassTarget.OtherModal,
+                    shape = shape,
+                    enabled = shadersEnabled,
+                )
+                .border(1.dp, EchoColors.GlassBorder, shape)
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = {},
+                )
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                text = "Downloads",
+                style = EchoTextStyles.SheetTitle,
+                color = EchoColors.White,
+            )
+            Text(
+                text = "$trackCount offline ${if (trackCount == 1) "song" else "songs"}",
+                style = EchoTextStyles.MiniPlayerArtist,
+                color = EchoColors.TextSecondary,
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            val actions = buildList {
+                if (trackCount > 0) {
+                    add(DownloadsModalAction("Shuffle Play", R.drawable.ic_shuffle, onClick = onShufflePlay))
+                    add(DownloadsModalAction("Play Next", R.drawable.ic_mini_play, onClick = onPlayNext))
+                    add(DownloadsModalAction("Add all to Queue", R.drawable.ic_ctx_play_next, onClick = onAddAllToQueue))
+                }
+                if (hasCustomOrder && onResetOrder != null) {
+                    add(DownloadsModalAction("Reset Custom Order", R.drawable.ic_repeat, onClick = onResetOrder))
+                }
+                if (hasDownloadedTracks && onDeleteAll != null) {
+                    add(
+                        DownloadsModalAction(
+                            label = "Delete All Downloads",
+                            iconRes = R.drawable.ic_trash,
+                            tint = Color(0xFFFF8A8A),
+                            onClick = onDeleteAll,
+                        ),
+                    )
+                }
+            }
+            if (actions.isEmpty()) {
+                Text(
+                    text = "No downloaded songs yet.",
+                    style = EchoTextStyles.MiniPlayerArtist,
+                    color = EchoColors.TextSecondary,
+                    modifier = Modifier.padding(vertical = 8.dp),
+                )
+            } else {
+                actions.forEach { action ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable(onClick = action.onClick)
+                            .padding(horizontal = 8.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            painter = painterResource(action.iconRes),
+                            contentDescription = action.label,
+                            tint = action.tint,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Text(
+                            text = action.label,
+                            style = EchoTextStyles.SheetBody.copy(fontSize = 15.sp),
+                            color = action.tint,
+                        )
+                    }
+                }
+            }
         }
     }
 }

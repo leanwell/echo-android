@@ -210,8 +210,8 @@ pub enum RepeatMode {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize, uniffi::Enum)]
 pub enum LyricsAlign {
-    Left,
     #[default]
+    Left,
     Center,
 }
 
@@ -265,7 +265,7 @@ impl Default for LyricsSettings {
         Self {
             theme: LyricsTheme::Spotlight,
             glow: true,
-            align: LyricsAlign::Center,
+            align: LyricsAlign::Left,
             font_size: 32.0,
             line_gap: 24.0,
             word_sync: true,

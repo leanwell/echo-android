@@ -1,5 +1,7 @@
 use std::num::NonZero;
 use std::sync::Arc;
+#[cfg(target_os = "android")]
+use std::sync::atomic::AtomicI32;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
@@ -25,10 +27,18 @@ pub struct AudioSinkBackend {
     flush_gen: Arc<AtomicU64>,
     #[cfg(target_os = "android")]
     stream_active_cmd: Arc<AtomicBool>,
+    #[cfg(target_os = "android")]
+    target_device_id: Arc<AtomicI32>,
+    #[cfg(target_os = "android")]
+    needs_reopen: Arc<AtomicBool>,
 }
 
 impl AudioSinkBackend {
     pub fn open() -> Result<Self, AudioError> {
+        Self::open_with_device(0)
+    }
+
+    pub fn open_with_device(initial_device_id: i32) -> Result<Self, AudioError> {
         let channels = NonZero::new(OUTPUT_CHANNELS).expect("non-zero channels");
         let sample_rate = NonZero::new(OUTPUT_SAMPLE_RATE).expect("non-zero sample rate");
         let (mixer, mixer_source) = mixer(channels, sample_rate);
@@ -39,6 +49,12 @@ impl AudioSinkBackend {
 
         #[cfg(target_os = "android")]
         let stream_active_cmd = Arc::new(AtomicBool::new(false));
+        #[cfg(target_os = "android")]
+        let target_device_id = Arc::new(AtomicI32::new(initial_device_id));
+        #[cfg(target_os = "android")]
+        let needs_reopen = Arc::new(AtomicBool::new(false));
+        #[cfg(not(target_os = "android"))]
+        let _ = initial_device_id;
 
         spawn_pcm_pump(
             mixer_source,
@@ -47,6 +63,10 @@ impl AudioSinkBackend {
             flush_gen.clone(),
             #[cfg(target_os = "android")]
             stream_active_cmd.clone(),
+            #[cfg(target_os = "android")]
+            target_device_id.clone(),
+            #[cfg(target_os = "android")]
+            needs_reopen.clone(),
         )?;
 
         Ok(Self {
@@ -56,7 +76,21 @@ impl AudioSinkBackend {
             flush_gen,
             #[cfg(target_os = "android")]
             stream_active_cmd,
+            #[cfg(target_os = "android")]
+            target_device_id,
+            #[cfg(target_os = "android")]
+            needs_reopen,
         })
+    }
+
+    pub fn set_output_device(&self, device_id: i32) {
+        #[cfg(target_os = "android")]
+        {
+            self.target_device_id.store(device_id, Ordering::Release);
+            self.needs_reopen.store(true, Ordering::Release);
+        }
+        #[cfg(not(target_os = "android"))]
+        let _ = device_id;
     }
 
     pub fn mixer(&self) -> &Mixer {
@@ -90,6 +124,8 @@ fn spawn_pcm_pump(
     shutdown: Arc<AtomicBool>,
     flush_gen: Arc<AtomicU64>,
     stream_active_cmd: Arc<AtomicBool>,
+    target_device_id: Arc<AtomicI32>,
+    needs_reopen: Arc<AtomicBool>,
 ) -> Result<(), AudioError> {
     use oboe::{
         AudioOutputCallback, AudioOutputStream, AudioOutputStreamSafe, AudioStream,
@@ -156,6 +192,7 @@ fn spawn_pcm_pump(
         cons: Option<ringbuf::HeapCons<f32>>,
         needs_reopen: Arc<AtomicBool>,
         flush_gen: Arc<AtomicU64>,
+        target_device_id: &Arc<AtomicI32>,
     ) -> Result<(AudioStreamAsync<Output, OboeRingCallback>, Option<ringbuf::HeapProd<f32>>), AudioError>
     {
         let (prod, actual_cons) = match cons {
@@ -167,35 +204,71 @@ fn spawn_pcm_pump(
             }
         };
 
+        let requested_id = target_device_id.load(Ordering::Acquire);
         let seen_flush_gen = flush_gen.load(Ordering::Acquire);
-        let callback = OboeRingCallback {
-            cons: actual_cons,
-            needs_reopen,
-            flush_gen,
-            seen_flush_gen,
-            primed: false,
+        let build_stream = |dev_id: i32| {
+            let callback = OboeRingCallback {
+                cons: actual_cons,
+                needs_reopen: needs_reopen.clone(),
+                flush_gen: flush_gen.clone(),
+                seen_flush_gen,
+                primed: false,
+            };
+            let mut builder = AudioStreamBuilder::default()
+                .set_performance_mode(PerformanceMode::PowerSaving)
+                .set_sharing_mode(SharingMode::Shared)
+                .set_usage(Usage::Media)
+                .set_content_type(ContentType::Music)
+                .set_format::<f32>()
+                .set_stereo()
+                .set_sample_rate(OUTPUT_SAMPLE_RATE as i32);
+            if dev_id > 0 {
+                builder = builder.set_device_id(dev_id);
+            }
+            builder.set_callback(callback).open_stream()
         };
 
-        let stream = AudioStreamBuilder::default()
-            .set_performance_mode(PerformanceMode::PowerSaving)
-            .set_sharing_mode(SharingMode::Shared)
-            .set_usage(Usage::Media)
-            .set_content_type(ContentType::Music)
-            .set_format::<f32>()
-            .set_stereo()
-            .set_sample_rate(OUTPUT_SAMPLE_RATE as i32)
-            .set_callback(callback)
-            .open_stream()
-            .map_err(|e| AudioError::Device(format!("Oboe open_stream failed: {e:?}")))?;
-
-        Ok((stream, prod))
+        // Note: `actual_cons` is moved into `build_stream`; if a requested device fails to open,
+        // recreate a fresh ringbuffer in the caller via `needs_reopen` or fall back cleanly on reopen.
+        match build_stream(requested_id) {
+            Ok(stream) => Ok((stream, prod)),
+            Err(err) => {
+                if requested_id > 0 {
+                    tracing::warn!(
+                        "Oboe open_stream failed for device_id={requested_id} ({err:?}); resetting to default device"
+                    );
+                    target_device_id.store(0, Ordering::Release);
+                    needs_reopen.store(true, Ordering::Release);
+                }
+                Err(AudioError::Device(format!("Oboe open_stream failed: {err:?}")))
+            }
+        }
     }
 
     let rb = HeapRb::<f32>::new(RING_CAPACITY_SAMPLES);
     let (mut prod, cons) = rb.split();
-    let needs_reopen = Arc::new(AtomicBool::new(false));
-    let (stream, _) = open_oboe_stream(Some(cons), needs_reopen.clone(), flush_gen.clone())?;
-    let mut stream_opt = Some(stream);
+    let initial_stream = match open_oboe_stream(
+        Some(cons),
+        needs_reopen.clone(),
+        flush_gen.clone(),
+        &target_device_id,
+    ) {
+        Ok((s, _)) => s,
+        Err(_) => {
+            target_device_id.store(0, Ordering::Release);
+            let retry_rb = HeapRb::<f32>::new(RING_CAPACITY_SAMPLES);
+            let (retry_prod, retry_cons) = retry_rb.split();
+            prod = retry_prod;
+            open_oboe_stream(
+                Some(retry_cons),
+                needs_reopen.clone(),
+                flush_gen.clone(),
+                &target_device_id,
+            )?
+            .0
+        }
+    };
+    let mut stream_opt = Some(initial_stream);
     let mut stream_started = false;
     let mut inactive_since: Option<Instant> = None;
     let mut stall_since: Option<Instant> = None;
@@ -230,7 +303,12 @@ fn spawn_pcm_pump(
                     let fresh_rb = HeapRb::<f32>::new(RING_CAPACITY_SAMPLES);
                     let (new_prod, new_cons) = fresh_rb.split();
                     prod = new_prod;
-                    match open_oboe_stream(Some(new_cons), needs_reopen.clone(), flush_gen.clone()) {
+                    match open_oboe_stream(
+                        Some(new_cons),
+                        needs_reopen.clone(),
+                        flush_gen.clone(),
+                        &target_device_id,
+                    ) {
                         Ok((mut new_stream, _)) => {
                             if want_active {
                                 match new_stream.request_start() {

@@ -1,3 +1,7 @@
+import java.io.File
+import java.io.StringReader
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
@@ -7,6 +11,42 @@ val echoAllAbis: Boolean = (project.findProperty("echoAllAbis") as? String)?.toB
 val echoAbis: String = (project.findProperty("echoAbis") as? String)
     ?: if (echoAllAbis) "arm64-v8a,armeabi-v7a,x86_64" else "arm64-v8a"
 val skipRustBuild: Boolean = (project.findProperty("skipRustBuild") as? String)?.toBoolean() == true
+val requireReleaseSigning: Boolean = (project.findProperty("requireReleaseSigning") as? String)?.toBoolean() == true
+val echoVersionCodeOverride: Int? = (project.findProperty("echoVersionCode") as? String)?.toIntOrNull()
+val echoVersionNameOverride: String? = (project.findProperty("echoVersionName") as? String)?.takeIf { it.isNotBlank() }
+
+val keystorePropsText: String? = providers
+    .fileContents(rootProject.layout.projectDirectory.file("keystore.properties"))
+    .asText
+    .orNull
+val keystoreProps = Properties().apply {
+    if (!keystorePropsText.isNullOrBlank()) {
+        load(StringReader(keystorePropsText))
+    }
+}
+
+val releaseStorePath: String? = providers.environmentVariable("ECHO_KEYSTORE_PATH").orNull
+    ?.takeIf { it.isNotBlank() }
+    ?: keystoreProps.getProperty("storeFile")?.takeIf { it.isNotBlank() }
+val releaseStorePassword: String? = providers.environmentVariable("ECHO_KEYSTORE_PASSWORD").orNull
+    ?.takeIf { it.isNotBlank() }
+    ?: keystoreProps.getProperty("storePassword")?.takeIf { it.isNotBlank() }
+val releaseKeyAlias: String? = providers.environmentVariable("ECHO_KEY_ALIAS").orNull
+    ?.takeIf { it.isNotBlank() }
+    ?: keystoreProps.getProperty("keyAlias")?.takeIf { it.isNotBlank() }
+val releaseKeyPassword: String? = providers.environmentVariable("ECHO_KEY_PASSWORD").orNull
+    ?.takeIf { it.isNotBlank() }
+    ?: keystoreProps.getProperty("keyPassword")?.takeIf { it.isNotBlank() }
+
+val releaseKeystoreFile = releaseStorePath?.let { rawPath ->
+    val rawFile = File(rawPath)
+    if (rawFile.isAbsolute) rawFile else rootProject.file(rawPath)
+}
+val hasReleaseSigning = releaseKeystoreFile != null &&
+    releaseKeystoreFile.exists() &&
+    !releaseStorePassword.isNullOrBlank() &&
+    !releaseKeyAlias.isNullOrBlank() &&
+    !releaseKeyPassword.isNullOrBlank()
 
 android {
     namespace = "com.leanwell.echo"
@@ -19,8 +59,8 @@ android {
         applicationId = "com.leanwell.echo"
         minSdk = 33
         targetSdk = 37
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = echoVersionCodeOverride ?: 1
+        versionName = echoVersionNameOverride ?: "0.1.2"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
@@ -28,8 +68,27 @@ android {
         }
     }
 
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = releaseKeystoreFile
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            } else if (requireReleaseSigning) {
+                throw GradleException(
+                    "Release signing credentials are missing. Provide keystore.properties or set " +
+                        "ECHO_KEYSTORE_PATH, ECHO_KEYSTORE_PASSWORD, ECHO_KEY_ALIAS, and ECHO_KEY_PASSWORD.",
+                )
+            }
             optimization {
                 enable = true
                 packageScope = setOf("androidx.**", "kotlin.**", "kotlinx.**")

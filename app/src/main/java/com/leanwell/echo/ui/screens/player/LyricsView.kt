@@ -331,7 +331,20 @@ fun LyricsView(
 
     val startMsList = remember(displayLines) { displayLines.map { it.startMs } }
     val endMsList = remember(displayLines) { displayLines.map { it.endMs } }
+    val effectiveEndMsList = remember(displayLines) {
+        displayLines.map { line ->
+            val wordMax = line.words.maxOfOrNull { it.endMs } ?: 0L
+            val bgEnd = line.backgroundEndMs ?: 0L
+            maxOf(line.endMs, wordMax, bgEnd)
+        }
+    }
     val isPlain = lyricsData?.syncKind == SyncKind.PLAIN
+    val interludeSlots = remember(startMsList, effectiveEndMsList, isPlain) {
+        computeInterludeSlots(startMsList, effectiveEndMsList, isPlain)
+    }
+    val interludeByLineIdx = remember(interludeSlots) {
+        interludeSlots.associateBy { it.beforeLineIndex }
+    }
 
     // Smoothed playback clock (180 ms snap, 10/s convergence) and animation state
     val livePositionMs = positionMsProvider?.invoke() ?: positionMs
@@ -342,10 +355,15 @@ fun LyricsView(
     var frameNowNanos by remember { mutableLongStateOf(SystemClock.elapsedRealtimeNanos()) }
 
     val adjPosMs = (livePositionMs + effectiveOffsetMs).coerceAtLeast(0L)
-    val activeSet = remember(startMsList, endMsList, isPlain, adjPosMs, lyricsData, lines) {
+    val activeInterlude = remember(interludeSlots, adjPosMs) {
+        findActiveInterlude(interludeSlots, adjPosMs)
+    }
+    val activeSet = remember(startMsList, endMsList, isPlain, adjPosMs, lyricsData, lines, activeInterlude) {
         if (lyricsData == null && lines.any { it.isActive }) {
             val idx = lines.indexOfFirst { it.isActive }
             ActiveSet(focus = idx, active = listOf(idx))
+        } else if (activeInterlude != null && !activeInterlude.isIntro) {
+            ActiveSet(focus = activeInterlude.beforeLineIndex - 1, active = emptyList())
         } else {
             computeActive(startMsList, endMsList, isPlain, adjPosMs)
         }
@@ -367,7 +385,7 @@ fun LyricsView(
     var scrollTweenStartNanos by remember { mutableLongStateOf(0L) }
     var scrollTweenFromY by remember { mutableFloatStateOf(0f) }
     var scrollTweenToY by remember { mutableFloatStateOf(0f) }
-    var lastTweenFocus by remember { mutableStateOf<Int?>(null) }
+    var lastTweenKey by remember { mutableStateOf<Pair<Int?, Int?>?>(null) }
 
     // Reset viewport when track/lyrics data reloads or enters Loading state
     val dataResetKey = lyricsData ?: lines
@@ -381,7 +399,7 @@ fun LyricsView(
         lineActivatedAtNanos.clear()
         isManualOverride = false
         scrollTweenActive = false
-        lastTweenFocus = null
+        lastTweenKey = null
         scrollAnim.snapTo(0f)
     }
 
@@ -413,16 +431,15 @@ fun LyricsView(
     val focusEased = motion.focusCurve.ease(focusRaw)
     val focusTransitionRunning = prevFocusIdx != null && focusRaw < 1f
 
-    val firstLineStartMs = displayLines.firstOrNull()?.startMs ?: 0L
-    val showIntroSlot = !isPlain && firstLineStartMs >= 2000L
-    val introFading = showIntroSlot &&
-        smoothPosMs >= firstLineStartMs.toDouble() &&
-        smoothPosMs < (firstLineStartMs + 300L).toDouble()
+    val anyInterludeAnimating = interludeSlots.any { slot ->
+        smoothPosMs >= slot.startMs.toDouble() &&
+            smoothPosMs < (slot.endMs.toDouble() + NOTE_FADE_OUT_MS)
+    }
 
     val anyCrossfadeRunning = (!motion.sweep && motion.crossfadeMs > 0f && activeSet.active.any { idx ->
         val t0 = lineActivatedAtNanos[idx] ?: return@any false
         ((frameNowNanos - t0) / 1_000_000f) < motion.crossfadeMs
-    }) || introFading
+    }) || anyInterludeAnimating
 
     val needsFrameLoop = isPlaying || focusTransitionRunning || scrollTweenActive || anyCrossfadeRunning
     val latestIsPlaying by rememberUpdatedState(isPlaying)
@@ -509,7 +526,7 @@ fun LyricsView(
         val viewportHeightPx = constraints.maxHeight.coerceAtLeast(1)
         val horizontalPadDp = 20.dp
         val horizontalPadPx = with(density) { horizontalPadDp.toPx() }
-        val introHeightPx = if (showIntroSlot) with(density) { 44.dp.toPx() } else 0f
+        val noteSlotHeightPx = with(density) { 44.dp.toPx() }
         val topPadPx = with(density) { 12.dp.toPx() }
         val bottomPadPx = max(viewportHeightPx * (1f - motion.anchor), with(density) { 120.dp.toPx() })
         val gapPx = with(density) { lineGapDp.toPx() }
@@ -560,8 +577,9 @@ fun LyricsView(
             )
         }
 
-        val measuredItems = remember(
+        val (measuredItems, interludeYTops) = remember(
             displayLines,
+            interludeByLineIdx,
             wrapConstraintWidth,
             primaryMeasureStyle,
             bgMeasureStyle,
@@ -573,14 +591,19 @@ fun LyricsView(
             gapPx,
             itemGapPx,
             topPadPx,
-            introHeightPx,
+            noteSlotHeightPx,
             primaryLineHeightPx,
             bgLineHeightPx,
             primaryExtraPadPx,
             bgExtraPadPx,
         ) {
-            var yCursor = topPadPx + introHeightPx
-            displayLines.map { line ->
+            var yCursor = topPadPx
+            val noteTops = HashMap<Int, Float>(interludeByLineIdx.size)
+            val items = displayLines.mapIndexed { idx, line ->
+                if (interludeByLineIdx.containsKey(idx)) {
+                    noteTops[idx] = yCursor
+                    yCursor += noteSlotHeightPx + if (idx == 0) 0f else gapPx * 0.5f
+                }
                 val primaryLayout = textMeasurer.measure(
                     text = line.text,
                     style = primaryMeasureStyle,
@@ -645,6 +668,7 @@ fun LyricsView(
                 yCursor += totalH + gapPx
                 item
             }
+            items to noteTops
         }
 
         val totalContentHeight = remember(measuredItems, bottomPadPx, viewportHeightPx) {
@@ -654,21 +678,40 @@ fun LyricsView(
         val maxScrollPx = (totalContentHeight - viewportHeightPx.toFloat()).coerceAtLeast(0f)
 
         // Synced anchor scroll tween + stagger origin
-        LaunchedEffect(focusIdx, isManualOverride, maxScrollPx, activeTheme, isPlain) {
+        LaunchedEffect(focusIdx, activeInterlude?.beforeLineIndex, isManualOverride, maxScrollPx, activeTheme, isPlain) {
             if (isManualOverride || isPlain) return@LaunchedEffect
-            val targetScroll = if (focusIdx != null && focusIdx in measuredItems.indices) {
-                val item = measuredItems[focusIdx]
-                val lineCenterY = item.yTopPx + item.totalHeightPx * 0.5f
-                (lineCenterY - viewportHeightPx * motion.anchor).coerceIn(0f, maxScrollPx)
-            } else {
-                0f
+            val targetScroll = when {
+                activeInterlude != null -> {
+                    if (activeInterlude.isIntro) {
+                        0f
+                    } else {
+                        val noteY = interludeYTops[activeInterlude.beforeLineIndex]
+                        if (noteY != null) {
+                            val noteCenterY = noteY + noteSlotHeightPx * 0.5f
+                            (noteCenterY - viewportHeightPx * motion.anchor).coerceIn(0f, maxScrollPx)
+                        } else if (focusIdx != null && focusIdx in measuredItems.indices) {
+                            val item = measuredItems[focusIdx]
+                            (item.yTopPx + item.totalHeightPx * 0.5f - viewportHeightPx * motion.anchor)
+                                .coerceIn(0f, maxScrollPx)
+                        } else {
+                            0f
+                        }
+                    }
+                }
+                focusIdx != null && focusIdx in measuredItems.indices -> {
+                    val item = measuredItems[focusIdx]
+                    val lineCenterY = item.yTopPx + item.totalHeightPx * 0.5f
+                    (lineCenterY - viewportHeightPx * motion.anchor).coerceIn(0f, maxScrollPx)
+                }
+                else -> 0f
             }
 
-            val focusChanged = focusIdx != lastTweenFocus
+            val tweenKey = focusIdx to activeInterlude?.beforeLineIndex
+            val focusChanged = tweenKey != lastTweenKey
             if (!focusChanged && abs(targetScroll - scrollAnim.value) <= 1.5f) {
                 return@LaunchedEffect
             }
-            lastTweenFocus = focusIdx
+            lastTweenKey = tweenKey
             scrollTweenStartNanos = SystemClock.elapsedRealtimeNanos()
             scrollTweenFromY = scrollAnim.value
             scrollTweenToY = targetScroll
@@ -774,22 +817,29 @@ fun LyricsView(
         ) {
             val scrollY = scrollAnim.value
 
-            if (showIntroSlot && (smoothPosMs < (firstLineStartMs + 300L).toDouble())) {
-                val introScreenY = topPadPx - scrollY
-                if (introScreenY + introHeightPx > -80f && introScreenY < viewportHeightPx + 80f) {
-                    IntroMusicNote(
-                        firstStartMs = firstLineStartMs,
-                        smoothPosMs = smoothPosMs,
-                        waveElapsed = waveElapsed,
-                        center = useCenterAlign,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = horizontalPadDp)
-                            .height(44.dp)
-                            .graphicsLayer {
-                                translationY = introScreenY
-                            },
-                    )
+            for (slot in interludeSlots) {
+                if (smoothPosMs >= slot.startMs.toDouble() &&
+                    smoothPosMs < (slot.endMs.toDouble() + NOTE_FADE_OUT_MS)
+                ) {
+                    val slotTop = interludeYTops[slot.beforeLineIndex] ?: continue
+                    val noteScreenY = slotTop - scrollY
+                    if (noteScreenY + noteSlotHeightPx > -80f && noteScreenY < viewportHeightPx + 80f) {
+                        key("interlude_${slot.beforeLineIndex}_${slot.startMs}") {
+                            InterludeMusicNote(
+                                slot = slot,
+                                smoothPosMs = smoothPosMs,
+                                waveElapsed = waveElapsed,
+                                center = useCenterAlign,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = horizontalPadDp)
+                                    .height(44.dp)
+                                    .graphicsLayer {
+                                        translationY = noteScreenY
+                                    },
+                            )
+                        }
+                    }
                 }
             }
 
@@ -803,10 +853,16 @@ fun LyricsView(
                 key(item.line.key) {
                     val line = item.line
                     val isActive = activeSet.active.contains(idx)
-                    val currDist = if (isActive) {
-                        0
-                    } else {
-                        focusIdx?.let { idx - it } ?: (idx + 1)
+                    val currDist = when {
+                        isActive -> 0
+                        activeInterlude != null && !activeInterlude.isIntro -> {
+                            if (idx < activeInterlude.beforeLineIndex) {
+                                idx - activeInterlude.beforeLineIndex
+                            } else {
+                                idx - activeInterlude.beforeLineIndex + 1
+                            }
+                        }
+                        else -> focusIdx?.let { idx - it } ?: (idx + 1)
                     }
 
                     val currDepth = if (isPlain) {
@@ -1105,8 +1161,8 @@ fun LyricsView(
 }
 
 @Composable
-private fun IntroMusicNote(
-    firstStartMs: Long,
+private fun InterludeMusicNote(
+    slot: InterludeSlot,
     smoothPosMs: Double,
     waveElapsed: Float,
     center: Boolean,
@@ -1114,18 +1170,9 @@ private fun IntroMusicNote(
 ) {
     val notePath = remember { Path() }
     Canvas(modifier = modifier) {
-        val firstF = firstStartMs.coerceAtLeast(1L).toDouble()
-        val fillFrac: Float
-        val opacity: Float
-        if (smoothPosMs < firstF) {
-            val raw = (smoothPosMs / firstF).toFloat().coerceIn(0f, 1f)
-            fillFrac = (raw * 0.85f + (raw * raw * (3f - 2f * raw)) * 0.15f).coerceIn(0f, 1f)
-            opacity = 1f
-        } else {
-            val fadeT = ((smoothPosMs - firstF).toFloat() / 300f).coerceIn(0f, 1f)
-            fillFrac = 1f
-            opacity = 1f - fadeT * fadeT * (3f - 2f * fadeT)
-        }
+        val visual = computeInterludeNoteVisual(slot, smoothPosMs)
+        val fillFrac = visual.fillFrac
+        val opacity = visual.opacity
         if (opacity <= 0.005f) return@Canvas
 
         val iconSize = 28.dp.toPx()
