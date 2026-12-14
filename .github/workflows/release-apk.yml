@@ -56,7 +56,9 @@ jobs:
             VERSION_CODE="${GITHUB_RUN_NUMBER}"
           fi
 
+          ABIS_CACHE_KEY="$(printf '%s' "$ABIS" | tr -d '[:space:]' | tr ',' '_')"
           echo "ABIS=$ABIS" >> "$GITHUB_ENV"
+          echo "ABIS_CACHE_KEY=$ABIS_CACHE_KEY" >> "$GITHUB_ENV"
           echo "VERSION_NAME=$VERSION_NAME" >> "$GITHUB_ENV"
           echo "VERSION_CODE=$VERSION_CODE" >> "$GITHUB_ENV"
 
@@ -83,7 +85,7 @@ jobs:
           path: |
             app/src/main/jniLibs
             app/build/generated/uniffi/main/kotlin
-          key: ${{ runner.os }}-rust-prebuilt-release-${{ env.ABIS }}-${{ hashFiles('rust/echo-core/Cargo.toml', 'rust/echo-core/Cargo.lock', 'rust/echo-core/src/**', 'rust/echo-core/.cargo/**', 'scripts/build_rust_android.py') }}
+          key: ${{ runner.os }}-rust-prebuilt-release-${{ env.ABIS_CACHE_KEY }}-${{ hashFiles('rust/echo-core/Cargo.toml', 'rust/echo-core/Cargo.lock', 'rust/echo-core/src/**', 'rust/echo-core/.cargo/**', 'scripts/build_rust_android.py') }}
 
       - name: Cache Rust dependencies and target artifacts
         if: steps.rust-prebuilt-cache.outputs.cache-hit != 'true'
