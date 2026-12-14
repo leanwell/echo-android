@@ -11,13 +11,6 @@
     <a href="#getting-started-android"><img src="https://img.shields.io/badge/Android-13%2B%20(API%2033)-3DDC84?logo=android&amp;logoColor=white&amp;style=flat" alt="Android 13+ (API 33)" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/github/license/leanwell/echo-android?label=License&amp;color=blue&amp;style=flat" alt="License" /></a>
   </p>
-  <p>
-    <a href="https://github.com/leanwell/echo-android/releases/latest">
-      <img src="assets/download-apk-button.svg" width="236" alt="Download Latest APK" />
-    </a>
-    <br />
-    <sub>Opens the latest release — expand <strong>Assets</strong> and tap the <code>.apk</code> file to install (Android 13+).</sub>
-  </p>
 </div>
 
 ---
