@@ -1,0 +1,9 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="1dp"
+    android:height="1dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M16 3a3 3 0 0 1 3 3v12c0 0.285-0.076 0.563-0.225 0.806-0.624 1.009-2.073 0.939-3.064 0.629a4.9 4.9 0 0 1-1.266-0.603L12 17.202l-2.445 1.63a4.9 4.9 0 0 1-1.266 0.603c-0.991 0.31-2.44 0.38-3.064-0.629A1.54 1.54 0 0 1 5 18V6a3 3 0 0 1 3-3Zm-7 8h6a1 1 0 0 0 0-2H9a1 1 0 0 0 0 2"/>
+</vector>

@@ -1,0 +1,24 @@
+# Gradle / Android build artifacts
+.gradle/
+.kotlin/
+/build/
+app/build/
+captures/
+.externalNativeBuild/
+.cxx/
+/local.properties
+
+# Rust / Native build artifacts
+rust/echo-core/target/
+app/src/main/jniLibs/
+
+# IDE files
+*.iml
+/.idea/
+
+# Local secrets & OS artifacts
+.env
+.env.local
+.DS_Store
+Thumbs.db
+*.log

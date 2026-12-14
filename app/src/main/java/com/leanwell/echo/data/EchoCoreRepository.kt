@@ -1,0 +1,292 @@
+package com.leanwell.echo.data
+
+import android.content.Context
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import uniffi.echo_core.AlbumItem
+import uniffi.echo_core.AmbientPaletteBridge
+import uniffi.echo_core.AppSettings
+import uniffi.echo_core.ArtistDetail
+import uniffi.echo_core.ArtistItem
+import uniffi.echo_core.EchoCore
+import uniffi.echo_core.EchoEventListener
+import uniffi.echo_core.EqSettingsBridge
+import uniffi.echo_core.ExpandedTab
+import uniffi.echo_core.KaraokeSettings
+import uniffi.echo_core.LyricsSource
+import uniffi.echo_core.ProgressThrottleMode
+import uniffi.echo_core.SearchFilterTab
+import uniffi.echo_core.TempStorageStats
+import uniffi.echo_core.Track
+import uniffi.echo_core.UiStateSnapshot
+import uniffi.echo_core.initEchoLogging
+import java.io.File
+
+data class PlaybackProgress(
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L,
+    val audioLevel: Float = 0f,
+)
+
+data class TrackArtworkState(
+    val trackId: String? = null,
+    val localFilePath: String? = null,
+    val coverLuminance: Float = 0f,
+    val palette: AmbientPaletteBridge = AmbientPaletteBridge(
+        primaryH = 0.68f,
+        primaryS = 0.48f,
+        primaryL = 0.16f,
+        secondaryH = 0.80f,
+        secondaryS = 0.45f,
+        secondaryL = 0.14f,
+    ),
+)
+
+data class UiToast(
+    val message: String,
+    val isError: Boolean,
+    val id: Long = System.nanoTime(),
+)
+
+data class ErrorBanner(
+    val summary: String,
+    val rawDetail: String,
+)
+
+class EchoCoreRepository(
+    context: Context,
+) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private var stateFlowOpt: MutableStateFlow<UiStateSnapshot>? = null
+    private val _state: MutableStateFlow<UiStateSnapshot>
+    val state: StateFlow<UiStateSnapshot>
+
+    private val _progress = MutableStateFlow(PlaybackProgress())
+    val progress: StateFlow<PlaybackProgress> = _progress.asStateFlow()
+
+    private val _artworkState = MutableStateFlow(TrackArtworkState())
+    val artworkState: StateFlow<TrackArtworkState> = _artworkState.asStateFlow()
+
+    private val _toasts = MutableSharedFlow<UiToast>(extraBufferCapacity = 16)
+    val toasts: SharedFlow<UiToast> = _toasts.asSharedFlow()
+
+    private val _errorBanner = MutableStateFlow<ErrorBanner?>(null)
+    val errorBanner: StateFlow<ErrorBanner?> = _errorBanner.asStateFlow()
+
+    private val core: EchoCore
+    private var artworkJob: Job? = null
+    private var lastArtworkKey: String? = null
+
+    private var isAppForeground: Boolean = true
+    private var isExpandedOpen: Boolean = false
+    private var isAudioMeterActive: Boolean = false
+
+    init {
+        System.loadLibrary("echo_core")
+        initEchoLogging()
+
+        val tempDir = File(context.cacheDir, "echo-stream-tmp").apply { mkdirs() }
+        val listener = object : EchoEventListener {
+            override fun onStateChanged(snapshot: UiStateSnapshot) {
+                stateFlowOpt?.value = snapshot
+                _progress.value = PlaybackProgress(
+                    positionMs = snapshot.positionMs.toLong(),
+                    durationMs = snapshot.durationMs.toLong(),
+                    audioLevel = _progress.value.audioLevel,
+                )
+                refreshArtworkIfNeeded(snapshot.currentTrack)
+            }
+
+            override fun onPlaybackProgress(posMs: ULong, durationMs: ULong, audioLevel: Float) {
+                _progress.value = PlaybackProgress(
+                    positionMs = posMs.toLong(),
+                    durationMs = durationMs.toLong(),
+                    audioLevel = audioLevel,
+                )
+            }
+
+            override fun onToast(message: String, isError: Boolean) {
+                _toasts.tryEmit(UiToast(message = message, isError = isError))
+            }
+
+            override fun onErrorBanner(summary: String, rawDetail: String) {
+                _errorBanner.value = ErrorBanner(summary = summary, rawDetail = rawDetail)
+            }
+        }
+
+        core = EchoCore(
+            dataDir = context.filesDir.absolutePath,
+            cacheDir = context.cacheDir.absolutePath,
+            tempDir = tempDir.absolutePath,
+            listener = listener,
+        )
+        val initial = core.snapshot()
+        _state = MutableStateFlow(initial)
+        stateFlowOpt = _state
+        state = _state.asStateFlow()
+        _progress.value = PlaybackProgress(
+            positionMs = initial.positionMs.toLong(),
+            durationMs = initial.durationMs.toLong(),
+        )
+        syncProgressThrottle()
+    }
+
+    private fun refreshArtworkIfNeeded(track: Track?) {
+        if (track == null || track.thumbnailUrl.isNullOrBlank()) {
+            lastArtworkKey = null
+            _artworkState.value = TrackArtworkState(trackId = track?.id)
+            return
+        }
+        val key = "${track.id}|${track.thumbnailUrl}"
+        if (key == lastArtworkKey) return
+        lastArtworkKey = key
+
+        val thumbUrl = track.thumbnailUrl!!
+        val trackId = track.id
+        artworkJob?.cancel()
+        artworkJob = scope.launch {
+            val info = core.prepareCroppedArtwork(trackId, thumbUrl) ?: return@launch
+            if (_state.value.currentTrack?.id == trackId) {
+                _artworkState.value = TrackArtworkState(
+                    trackId = trackId,
+                    localFilePath = info.localFilePath,
+                    coverLuminance = info.coverLuminance,
+                    palette = info.palette,
+                )
+            }
+        }
+    }
+
+    fun setAppForeground(foreground: Boolean) {
+        isAppForeground = foreground
+        syncProgressThrottle()
+    }
+
+    fun setExpandedOpen(expanded: Boolean) {
+        isExpandedOpen = expanded
+        core.setExpandedOpen(expanded)
+        syncProgressThrottle()
+    }
+
+    fun setAudioMeterActive(active: Boolean) {
+        if (isAudioMeterActive != active) {
+            isAudioMeterActive = active
+            syncProgressThrottle()
+        }
+    }
+
+    private fun syncProgressThrottle() {
+        val snap = _state.value
+        val browseAudioActive = snap.shaderSettings.enabled &&
+            snap.shaderSettings.audioReactive &&
+            snap.shaderSettings.showOnBrowsePages
+        val mode = when {
+            !isAppForeground -> ProgressThrottleMode.BACKGROUND0_HZ
+            snap.gameMode -> ProgressThrottleMode.GAME_MODE1_HZ
+            isExpandedOpen || isAudioMeterActive || browseAudioActive -> ProgressThrottleMode.EXPANDED30_HZ
+            else -> ProgressThrottleMode.BROWSE4_HZ
+        }
+        core.setProgressMode(mode)
+    }
+
+    fun setNetworkPolicy(isMetered: Boolean, isBatterySaver: Boolean) {
+        core.setNetworkPolicy(isMetered, isBatterySaver)
+    }
+
+    fun setFocusDuckGain(gain: Float) {
+        core.setFocusDuckGain(gain)
+    }
+
+    fun dismissErrorBanner() {
+        _errorBanner.value = null
+    }
+
+    fun loadHome(forceRefresh: Boolean = false) = core.loadHome(forceRefresh)
+    fun loadDiscover() = core.loadDiscover()
+    fun refreshDiscover() = core.refreshDiscover()
+    fun liveSearch(query: String) = core.liveSearch(query)
+    fun submitSearch(query: String) = core.submitSearch(query)
+    fun setSearchFilter(filter: SearchFilterTab) = core.setSearchFilter(filter)
+    fun removeSearchHistoryItem(query: String) = core.removeSearchHistoryItem(query)
+    fun clearSearchHistory() = core.clearSearchHistory()
+    fun setIncludeYoutubeVideos(enabled: Boolean) = core.setIncludeYoutubeVideos(enabled)
+
+    fun playTrackWithRadio(track: Track) = core.playTrackWithRadio(track)
+    fun playCollectionAt(tracks: List<Track>, index: Int, isPlaylist: Boolean, shuffle: Boolean) {
+        core.playCollectionAt(tracks, index.toUInt(), isPlaylist, shuffle)
+    }
+
+    fun togglePlayPause() = core.togglePlayPause()
+    fun pause() = core.pause()
+    fun resume() = core.resume()
+    fun stop() = core.stop()
+    fun nextTrack() = core.nextTrack()
+    fun prevTrack() = core.prevTrack()
+    fun seekTo(positionMs: Long) = core.seekTo(positionMs.coerceAtLeast(0L).toULong())
+    fun jumpQueue(index: Int) = core.jumpQueue(index.toUInt())
+    fun moveQueueTrack(fromIdx: Int, toIdx: Int) = core.moveQueueTrack(fromIdx.toUInt(), toIdx.toUInt())
+    fun insertPlayNext(track: Track) = core.insertPlayNext(track)
+    fun addToQueue(track: Track) = core.addToQueue(track)
+    fun removeFromQueue(index: Int) = core.removeFromQueue(index.toUInt())
+
+    fun setShuffle(enabled: Boolean) = core.setShuffle(enabled)
+    fun cycleRepeatMode() = core.cycleRepeatMode()
+    fun setRadioEnabled(enabled: Boolean) = core.setRadioEnabled(enabled)
+    fun setVolume(volume: Float) = core.setVolume(volume)
+    fun toggleMute() = core.toggleMute()
+
+    fun toggleSaveTrack(track: Track) = core.toggleSaveTrack(track)
+    fun toggleSaveAlbum(album: AlbumItem) = core.toggleSaveAlbum(album)
+    fun downloadTrack(track: Track) = core.downloadTrack(track)
+    fun cancelDownload(trackId: String) = core.cancelDownload(trackId)
+    fun removeDownloadedTrack(trackId: String) = core.removeDownloadedTrack(trackId)
+    fun createCustomPlaylist(name: String) = core.createCustomPlaylist(name)
+    fun renameCustomPlaylist(playlistId: String, newName: String) =
+        core.renameCustomPlaylist(playlistId, newName)
+    fun deleteCustomPlaylist(playlistId: String) = core.deleteCustomPlaylist(playlistId)
+    fun addTrackToPlaylist(playlistId: String, track: Track) =
+        core.addTrackToPlaylist(playlistId, track)
+    fun removeTrackFromPlaylist(playlistId: String, trackId: String) =
+        core.removeTrackFromPlaylist(playlistId, trackId)
+    fun removeHomeTrack(trackId: String) = core.removeHomeTrack(trackId)
+
+    suspend fun openCollection(item: AlbumItem): List<Track> = core.openCollection(item)
+    suspend fun openArtist(item: ArtistItem): ArtistDetail = core.openArtist(item)
+
+    fun updateEq(settings: EqSettingsBridge) = core.updateEq(settings)
+    fun updateKaraoke(settings: KaraokeSettings) = core.updateKaraoke(settings)
+    fun updateCrossfade(enabled: Boolean, intensity: Float) = core.updateCrossfade(enabled, intensity)
+    fun updateSettings(settings: AppSettings) {
+        core.updateSettings(settings)
+        syncProgressThrottle()
+    }
+
+    fun fetchLyricsForCurrent(
+        forceRefresh: Boolean = false,
+        targetSource: LyricsSource? = null,
+    ) = core.fetchLyricsForCurrent(forceRefresh, targetSource)
+
+    fun setLyricsOffsetMs(offsetMs: Long) = core.setLyricsOffsetMs(offsetMs)
+
+    fun setGameMode(enabled: Boolean) {
+        core.setGameMode(enabled)
+        syncProgressThrottle()
+    }
+
+    fun setLastExpandedTab(tab: ExpandedTab) = core.setLastExpandedTab(tab)
+    fun clearTempFiles(): Long = core.clearTempFiles().toLong()
+    fun measureTempStorage(): TempStorageStats = core.measureTempStorage()
+    fun getCachedAudioPath(trackId: String): String? = core.getCachedAudioPath(trackId)
+    fun playLocalStemFile(trackId: String, wavPath: String) = core.playLocalStemFile(trackId, wavPath)
+    fun restoreOriginalStream(trackId: String) = core.restoreOriginalStream(trackId)
+}
