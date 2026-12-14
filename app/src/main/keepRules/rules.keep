@@ -10,3 +10,8 @@
 #-keepclassmembers class fqcn.of.javascript.interface.for.webview {
 #   public *;
 #}
+
+# Prevent R8 package-scoped optimization (packageScope = androidx/kotlin/kotlinx)
+# from repackaging classes out of their original packages while keeping package-private
+# superclasses in kotlin.text, which causes IllegalAccessError at runtime (e.g. String.trim()).
+-dontobfuscate

@@ -70,7 +70,17 @@ jobs:
         with:
           targets: aarch64-linux-android
 
+      - name: Cache prebuilt Rust JNI libraries and UniFFI bindings
+        id: rust-prebuilt-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            app/src/main/jniLibs
+            app/build/generated/uniffi/main/kotlin
+          key: ${{ runner.os }}-rust-prebuilt-debug-arm64-v8a-${{ hashFiles('rust/echo-core/Cargo.toml', 'rust/echo-core/Cargo.lock', 'rust/echo-core/src/**', 'rust/echo-core/.cargo/**', 'scripts/build_rust_android.py') }}
+
       - name: Cache Rust dependencies and target artifacts
+        if: steps.rust-prebuilt-cache.outputs.cache-hit != 'true'
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: 'rust/echo-core -> target'
@@ -83,15 +93,14 @@ jobs:
             /usr/local/lib/android/sdk/platforms/android-37.0
             /usr/local/lib/android/sdk/build-tools/36.0.0
             /usr/local/lib/android/sdk/ndk/30.0.16248370
-            /usr/local/lib/android/sdk/licenses
-          key: ${{ runner.os }}-android-sdk-37.0-bt-36.0.0-ndk-30.0.16248370-v1
+          key: ${{ runner.os }}-android-sdk-37.0-bt-36.0.0-ndk-30.0.16248370-v2
 
       - name: Install Android SDK 37, Build-Tools 36.0.0, and NDK 30
         run: |
           set -euo pipefail
+          SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
           if [ ! -d "${ANDROID_HOME}/platforms/android-37.0" ] || [ ! -d "${ANDROID_HOME}/build-tools/36.0.0" ] || [ ! -d "${ANDROID_HOME}/ndk/30.0.16248370" ]; then
-            SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
-            yes | "$SDKMANAGER" --licenses > /dev/null || true
             "$SDKMANAGER" --install \
               "platform-tools" \
               "platforms;android-37.0" \
@@ -106,6 +115,14 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
 
       - name: Run Android JVM unit tests
+        env:
+          RUST_CACHE_HIT: ${{ steps.rust-prebuilt-cache.outputs.cache-hit }}
         run: |
+          set -euo pipefail
+          SKIP_RUST_BUILD=false
+          if [ "$RUST_CACHE_HIT" == "true" ] && [ -s "app/build/generated/uniffi/main/kotlin/uniffi/echo_core/echo_core.kt" ] && [ -s "app/src/main/jniLibs/arm64-v8a/libecho_core.so" ]; then
+            SKIP_RUST_BUILD=true
+          fi
+          echo "Using prebuilt Rust cache: skipRustBuild=${SKIP_RUST_BUILD}"
           chmod +x gradlew
-          ./gradlew :app:testDebugUnitTest
+          ./gradlew :app:testDebugUnitTest -PskipRustBuild="$SKIP_RUST_BUILD"
