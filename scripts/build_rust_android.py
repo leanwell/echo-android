@@ -198,6 +198,10 @@ def main() -> int:
     primary_abi = "arm64-v8a" if "arm64-v8a" in abis else abis[0]
     primary_so = JNI_LIBS_DIR / primary_abi / "libecho_core.so"
 
+    if UNIFFI_OUT_DIR.exists():
+        shutil.rmtree(UNIFFI_OUT_DIR)
+    UNIFFI_OUT_DIR.mkdir(parents=True, exist_ok=True)
+
     bindgen_cmd = [
         "cargo",
         "run",
@@ -207,12 +211,19 @@ def main() -> int:
         "generate",
         "--library",
         str(primary_so),
+        "--crate",
+        "echo_core",
         "--language",
         "kotlin",
         "--out-dir",
         str(UNIFFI_OUT_DIR),
     ]
     run_cmd(bindgen_cmd, RUST_CRATE_DIR, base_env)
+
+    expected_kt = UNIFFI_OUT_DIR / "uniffi" / "echo_core" / "echo_core.kt"
+    if not expected_kt.exists() or expected_kt.stat().st_size == 0:
+        raise RuntimeError(f"UniFFI failed to generate non-empty Kotlin bindings at {expected_kt}")
+
     print(f"Generated UniFFI Kotlin bindings in {UNIFFI_OUT_DIR}")
     return 0
 
