@@ -4,9 +4,19 @@ on:
   push:
     branches:
       - main
+    paths-ignore:
+      - 'README.md'
+      - 'CREDITS.md'
+      - 'LICENSE'
+      - 'assets/**'
   pull_request:
     branches:
       - main
+    paths-ignore:
+      - 'README.md'
+      - 'CREDITS.md'
+      - 'LICENSE'
+      - 'assets/**'
   workflow_dispatch:
 
 permissions:
@@ -65,16 +75,29 @@ jobs:
         with:
           workspaces: 'rust/echo-core -> target'
 
+      - name: Cache Android SDK 37, Build-Tools 36.0.0, and NDK 30
+        id: android-sdk-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            /usr/local/lib/android/sdk/platforms/android-37.0
+            /usr/local/lib/android/sdk/build-tools/36.0.0
+            /usr/local/lib/android/sdk/ndk/30.0.16248370
+            /usr/local/lib/android/sdk/licenses
+          key: ${{ runner.os }}-android-sdk-37.0-bt-36.0.0-ndk-30.0.16248370-v1
+
       - name: Install Android SDK 37, Build-Tools 36.0.0, and NDK 30
         run: |
           set -euo pipefail
-          SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
-          yes | "$SDKMANAGER" --licenses > /dev/null || true
-          "$SDKMANAGER" --install \
-            "platform-tools" \
-            "platforms;android-37.0" \
-            "build-tools;36.0.0" \
-            "ndk;30.0.16248370"
+          if [ ! -d "${ANDROID_HOME}/platforms/android-37.0" ] || [ ! -d "${ANDROID_HOME}/build-tools/36.0.0" ] || [ ! -d "${ANDROID_HOME}/ndk/30.0.16248370" ]; then
+            SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+            yes | "$SDKMANAGER" --licenses > /dev/null || true
+            "$SDKMANAGER" --install \
+              "platform-tools" \
+              "platforms;android-37.0" \
+              "build-tools;36.0.0" \
+              "ndk;30.0.16248370"
+          fi
           echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/30.0.16248370" >> "$GITHUB_ENV"
           echo "${ANDROID_HOME}/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
           echo "${ANDROID_HOME}/platform-tools" >> "$GITHUB_PATH"
