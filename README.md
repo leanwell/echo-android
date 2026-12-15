@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/readme-logo.svg" width="320" alt="Echo" />
   <p>
-    <strong>A lightweight, native Android YouTube Music client built with Kotlin, Jetpack Compose, and Rust.</strong>
+    <strong>A native Android YouTube Music client built with Kotlin, Jetpack Compose, and Rust.</strong>
   </p>
   <p>
     <a href="https://github.com/leanwell/echo-android/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/leanwell/echo-android/ci.yml?branch=main&amp;label=CI&amp;logo=githubactions&amp;logoColor=white&amp;style=flat" alt="CI" /></a>
