@@ -153,6 +153,6 @@ object FakeData {
         SettingsSection("karaoke", "Karaoke", toggleLabel = "Vocal Removal", toggleValue = false),
         SettingsSection("lyrics", "Lyrics", toggleLabel = "Word-by-Word Sync", toggleValue = true),
         SettingsSection("display", "Display", toggleLabel = "Edge-to-Edge Backdrop", toggleValue = true),
-        SettingsSection("about", "About", toggleLabel = "Echo Android UI v0.1.2", toggleValue = true),
+        SettingsSection("about", "About", toggleLabel = "Echo Android UI v0.2.0", toggleValue = true),
     )
 }

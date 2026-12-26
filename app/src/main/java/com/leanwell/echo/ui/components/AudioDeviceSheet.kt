@@ -3,11 +3,9 @@ package com.leanwell.echo.ui.components
 import android.content.Context
 import android.media.MediaRouter2
 import android.os.Build
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -26,15 +24,13 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -42,14 +38,13 @@ import com.leanwell.echo.R
 import com.leanwell.echo.model.AudioDevice
 import com.leanwell.echo.model.AudioDeviceKind
 import com.leanwell.echo.model.Track
-import com.leanwell.echo.ui.glass.GlassTarget
-import com.leanwell.echo.ui.glass.echoLiquid
 import com.leanwell.echo.ui.theme.EchoColors
 import com.leanwell.echo.ui.theme.EchoTextStyles
+import com.leanwell.echo.ui.theme.InterFontFamily
 import io.github.fletchmckee.liquid.LiquidState
 
 /**
- * Audio output picker matching Figma `Components -> Air Play Action Sheet` (`17:1455`).
+ * Audio output picker rendered as an Apple-native draggable bottom sheet with pill helper handle.
  */
 @Composable
 fun AudioDeviceSheet(
@@ -62,219 +57,195 @@ fun AudioDeviceSheet(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
-    val maxSheetHeight = (LocalConfiguration.current.screenHeightDp - 40).coerceAtLeast(180).dp
-    val sheetShape = RoundedCornerShape(28.dp)
-    val selectedDevice = devices.firstOrNull { it.isSelected } ?: devices.first()
+    val selectedDevice = devices.firstOrNull { it.isSelected } ?: devices.firstOrNull()
 
-    Box(
-        modifier = modifier
-            .fillMaxSize()
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = onDismiss,
-            ),
-        contentAlignment = Alignment.Center,
+    EchoDraggableBottomSheet(
+        onDismiss = onDismiss,
+        modifier = modifier,
     ) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            modifier = Modifier
-                .heightIn(max = maxSheetHeight)
-                .verticalScroll(rememberScrollState())
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    onClick = {},
-                ),
+        // Header: artwork + title/artist + soundwave + close button
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Column(
+            EchoArtwork(
+                url = track.thumbnailUrl,
+                contentDescription = track.title,
+                fallbackRes = track.coverRes,
                 modifier = Modifier
-                    .width(300.dp)
-                    .echoLiquid(
-                        state = liquidState,
-                        target = GlassTarget.Popup,
-                        shape = sheetShape,
-                        enabled = shadersEnabled,
-                    )
-                    .border(1.dp, EchoColors.GlassBorder, sheetShape)
-                    .padding(14.dp),
+                    .size(48.dp)
+                    .clip(RoundedCornerShape(10.dp)),
+            )
+            Spacer(modifier = Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = track.title,
+                    fontFamily = InterFontFamily,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 16.sp,
+                    color = EchoColors.White,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = track.artist,
+                    fontFamily = InterFontFamily,
+                    fontSize = 13.sp,
+                    color = EchoColors.TextSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(2.5.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                // Header: 50dp cover + Title/Artist + Soundwave bars
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    EchoArtwork(
-                        url = track.thumbnailUrl,
-                        contentDescription = track.title,
-                        fallbackRes = track.coverRes,
+                listOf(4, 7, 17, 15, 9, 3).forEach { h ->
+                    Box(
                         modifier = Modifier
-                            .size(50.dp)
-                            .clip(RoundedCornerShape(10.dp)),
+                            .width(2.2.dp)
+                            .height(h.dp)
+                            .clip(RoundedCornerShape(1.dp))
+                            .background(EchoColors.EchoAccent),
                     )
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = track.title,
-                            style = EchoTextStyles.SheetTitle,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = track.artist,
-                            style = EchoTextStyles.SheetBody,
-                            color = EchoColors.White.copy(alpha = 0.85f),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    // Static soundwave motif matching Figma `Soundwave`
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(2.5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        listOf(4, 7, 17, 15, 9, 3).forEach { h ->
-                            Box(
-                                modifier = Modifier
-                                    .width(2.2.dp)
-                                    .height(h.dp)
-                                    .clip(RoundedCornerShape(1.dp))
-                                    .background(EchoColors.SoundwaveBar),
-                            )
-                        }
-                    }
                 }
+            }
+            Spacer(modifier = Modifier.width(12.dp))
+            ProfileCloseButton(onClick = onDismiss)
+        }
 
-                Spacer(modifier = Modifier.height(14.dp))
+        Spacer(modifier = Modifier.height(18.dp))
 
-                // Device capsule rows (48dp height, r=100dp)
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    devices.forEach { device ->
-                        val iconRes = when (device.kind) {
-                            AudioDeviceKind.Headphones -> R.drawable.ic_device_headphones
-                            AudioDeviceKind.Phone -> R.drawable.ic_device_phone
-                            AudioDeviceKind.Laptop -> R.drawable.ic_device_laptop
-                        }
-                        if (device.isSelected) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(48.dp)
-                                    .clip(RoundedCornerShape(100.dp))
-                                    .background(EchoColors.SheetSelectedOverlay)
-                                    .clickable {
-                                        onSelectDevice(device)
-                                    },
-                            ) {
-                                // Left bright pill portion matching Figma `Air Pods Max` highlight
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth(0.58f)
-                                        .height(48.dp)
-                                        .clip(
-                                            RoundedCornerShape(
-                                                topStart = 100.dp,
-                                                bottomStart = 100.dp,
-                                            ),
-                                        )
-                                        .background(EchoColors.White),
-                                )
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .padding(horizontal = 16.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                ) {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Icon(
-                                            painter = painterResource(iconRes),
-                                            contentDescription = null,
-                                            tint = EchoColors.Black,
-                                            modifier = Modifier.size(18.dp),
-                                        )
-                                        Spacer(modifier = Modifier.width(8.dp))
-                                        Text(
-                                            text = device.name,
-                                            style = EchoTextStyles.SheetButton,
-                                            color = EchoColors.Black,
-                                            maxLines = 1,
-                                        )
-                                    }
-                                    Icon(
-                                        painter = painterResource(R.drawable.ic_check),
-                                        contentDescription = "Selected",
-                                        tint = EchoColors.Black,
-                                        modifier = Modifier.size(18.dp),
-                                    )
-                                }
-                            }
-                        } else {
+        Text(
+            text = "SPEAKERS & HEADPHONES",
+            fontFamily = InterFontFamily,
+            fontWeight = FontWeight.Medium,
+            fontSize = 12.sp,
+            color = EchoColors.TextSecondary,
+            letterSpacing = 0.5.sp,
+            modifier = Modifier.padding(start = 4.dp, bottom = 8.dp),
+        )
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 320.dp)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            devices.forEach { device ->
+                val iconRes = when (device.kind) {
+                    AudioDeviceKind.Headphones -> R.drawable.ic_device_headphones
+                    AudioDeviceKind.Phone -> R.drawable.ic_device_phone
+                    AudioDeviceKind.Laptop -> R.drawable.ic_device_laptop
+                }
+                if (device.isSelected) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(52.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(EchoColors.White)
+                            .clickable { onSelectDevice(device) }
+                            .padding(horizontal = 16.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxSize(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
                             Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(48.dp)
-                                    .clip(RoundedCornerShape(100.dp))
-                                    .background(Color(0x28FFFFFF))
-                                    .clickable {
-                                        onSelectDevice(device)
-                                    }
-                                    .padding(horizontal = 16.dp),
                                 verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f),
                             ) {
                                 Icon(
                                     painter = painterResource(iconRes),
                                     contentDescription = null,
-                                    tint = EchoColors.White,
-                                    modifier = Modifier.size(18.dp),
+                                    tint = EchoColors.Black,
+                                    modifier = Modifier.size(20.dp),
                                 )
-                                Spacer(modifier = Modifier.width(8.dp))
+                                Spacer(modifier = Modifier.width(12.dp))
                                 Text(
                                     text = device.name,
                                     style = EchoTextStyles.SheetButton,
-                                    color = EchoColors.White,
+                                    color = EchoColors.Black,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
+                            Icon(
+                                painter = painterResource(R.drawable.ic_check),
+                                contentDescription = "Selected",
+                                tint = EchoColors.EchoAccent,
+                                modifier = Modifier.size(18.dp),
+                            )
                         }
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(52.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(Color(0xFF27262C))
+                            .clickable { onSelectDevice(device) }
+                            .padding(horizontal = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            painter = painterResource(iconRes),
+                            contentDescription = null,
+                            tint = EchoColors.White,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Text(
+                            text = device.name,
+                            style = EchoTextStyles.SheetButton,
+                            color = EchoColors.White,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                 }
             }
+        }
 
-            Spacer(modifier = Modifier.height(10.dp))
+        Spacer(modifier = Modifier.height(14.dp))
 
-            // Active device chip below sheet (matching Figma `Frame 289`)
-            Row(
-                modifier = Modifier
-                    .height(32.dp)
-                    .echoLiquid(
-                        state = liquidState,
-                        target = GlassTarget.Popup,
-                        shape = RoundedCornerShape(23.dp),
-                        enabled = shadersEnabled,
-                    )
-                    .border(1.dp, EchoColors.GlassBorder, RoundedCornerShape(23.dp))
-                    .clickable {
-                        if (!openSystemMediaOutput(context)) {
-                            onDismiss()
-                        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .background(Color(0xFF27262C))
+                .border(0.75.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(16.dp))
+                .clickable {
+                    if (!openSystemMediaOutput(context)) {
+                        onDismiss()
                     }
-                    .padding(horizontal = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Icon(
-                    painter = painterResource(R.drawable.ic_device_headphones),
-                    contentDescription = null,
-                    tint = EchoColors.White,
-                    modifier = Modifier.size(13.dp),
-                )
-                Text(
-                    text = selectedDevice.name,
-                    style = EchoTextStyles.NavLabel.copy(fontSize = 11.sp),
-                )
-            }
+                }
+                .padding(horizontal = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+        ) {
+            Icon(
+                painter = painterResource(R.drawable.ic_device_headphones),
+                contentDescription = null,
+                tint = EchoColors.White,
+                modifier = Modifier.size(18.dp),
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = selectedDevice?.let { "System Output · ${it.name}" } ?: "System Output Switcher",
+                fontFamily = InterFontFamily,
+                fontWeight = FontWeight.Medium,
+                fontSize = 14.sp,
+                color = EchoColors.White,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }

@@ -41,6 +41,9 @@ fun EchoTopBar(
     shadersEnabled: Boolean,
     onBackClick: () -> Unit,
     onSearchClick: () -> Unit,
+    profileDisplayName: String = "Echo Listener",
+    profileAvatarColorIndex: Int = 0,
+    onProfileClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val paddingHorizontal = if (showBack) 17.dp else 23.dp
@@ -102,6 +105,14 @@ fun EchoTopBar(
                     .width(100.dp)
                     .height(18.dp),
             )
+            if (onProfileClick != null) {
+                ProfileAvatarCircle(
+                    displayName = profileDisplayName,
+                    colorIndex = profileAvatarColorIndex,
+                    sizeDp = 34,
+                    onClick = onProfileClick,
+                )
+            }
         }
     }
 }

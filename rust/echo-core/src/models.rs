@@ -15,6 +15,8 @@ pub struct Track {
     pub thumbnail_url: Option<String>,
     #[serde(default)]
     pub is_video: bool,
+    #[serde(default)]
+    pub is_explicit: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
@@ -609,7 +611,7 @@ impl Default for ShaderSettings {
             speed_multiplier: 4.0,
             scale_boost_pct: 2.0,
             seekbar_match_album_art: true,
-            seekbar_custom_color: 0x7B5CFAFF,
+            seekbar_custom_color: 0x3A3A3CFF,
             animated_cover_art: false,
             full_bleed_rotating_blur: false,
             glass_top_picks: false,
@@ -633,6 +635,71 @@ impl Default for MotionSettings {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize, uniffi::Enum)]
+pub enum AudioFocusMode {
+    #[default]
+    Pause,
+    Duck,
+    Ignore,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize, uniffi::Enum)]
+pub enum AudioQuality {
+    #[default]
+    Auto,
+    High,
+    Medium,
+    DataSaver,
+}
+
+impl AudioQuality {
+    pub fn max_bitrate_bps(self) -> Option<u32> {
+        match self {
+            Self::Auto | Self::High => None,
+            Self::Medium => Some(160_000),
+            Self::DataSaver => Some(96_000),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+pub struct TrackPlayStat {
+    pub track: Track,
+    pub play_count: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+pub struct ArtistPlayStat {
+    pub artist: String,
+    pub play_count: u64,
+    pub played_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+pub struct DailyPlayStat {
+    pub day_label: String,
+    pub play_count: u64,
+    pub played_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize, uniffi::Enum)]
+pub enum StatsPeriod {
+    Daily,
+    #[default]
+    Weekly,
+    Monthly,
+    Yearly,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
+pub struct ListeningStats {
+    pub total_tracks_played: u64,
+    pub total_listening_ms: u64,
+    pub top_tracks: Vec<TrackPlayStat>,
+    pub top_artists: Vec<ArtistPlayStat>,
+    pub daily_activity: Vec<DailyPlayStat>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EchoPreferencesExport {
@@ -648,6 +715,14 @@ pub struct EchoPreferencesExport {
     pub game_mode: bool,
     #[serde(default = "default_true")]
     pub include_youtube_videos: bool,
+    #[serde(default)]
+    pub audio_focus_mode: AudioFocusMode,
+    #[serde(default)]
+    pub offline_mode: bool,
+    #[serde(default)]
+    pub stream_quality: AudioQuality,
+    #[serde(default)]
+    pub download_quality: AudioQuality,
 }
 
 impl Default for EchoPreferencesExport {
@@ -663,6 +738,10 @@ impl Default for EchoPreferencesExport {
             crossfade_intensity: 0.50,
             game_mode: false,
             include_youtube_videos: true,
+            audio_focus_mode: AudioFocusMode::Pause,
+            offline_mode: false,
+            stream_quality: AudioQuality::Auto,
+            download_quality: AudioQuality::High,
         }
     }
 }
@@ -680,6 +759,10 @@ pub struct AppSettings {
     pub game_mode: bool,
     pub include_youtube_videos: bool,
     pub radio_enabled: bool,
+    pub audio_focus_mode: AudioFocusMode,
+    pub offline_mode: bool,
+    pub stream_quality: AudioQuality,
+    pub download_quality: AudioQuality,
 }
 
 impl Default for AppSettings {
@@ -696,6 +779,10 @@ impl Default for AppSettings {
             game_mode: false,
             include_youtube_videos: true,
             radio_enabled: true,
+            audio_focus_mode: AudioFocusMode::Pause,
+            offline_mode: false,
+            stream_quality: AudioQuality::Auto,
+            download_quality: AudioQuality::High,
         }
     }
 }
@@ -816,6 +903,7 @@ pub struct UiStateSnapshot {
     pub live_search_query: String,
     pub live_search_status: LoadStateStatus,
     pub live_search_results: SearchResults,
+    pub live_search_suggestions: Vec<String>,
     pub include_youtube_videos: bool,
 
     pub saved_tracks: Vec<Track>,
@@ -849,10 +937,15 @@ pub struct UiStateSnapshot {
 
     pub eq_settings: EqSettingsBridge,
     pub karaoke_settings: KaraokeSettings,
+    pub karaoke_status: KaraokeRuntimeStatus,
     pub shader_settings: ShaderSettings,
     pub motion_settings: MotionSettings,
     pub lyrics_settings: LyricsSettings,
     pub ui_scale: f32,
+    pub audio_focus_mode: AudioFocusMode,
+    pub offline_mode: bool,
+    pub stream_quality: AudioQuality,
+    pub download_quality: AudioQuality,
 
     pub expanded_open: bool,
     pub lyrics_status: LoadStateStatus,
@@ -941,6 +1034,7 @@ mod tests {
             duration_secs: 180,
             thumbnail_url: url.map(str::to_string),
             is_video: false,
+            is_explicit: false,
         };
         let mut pl = CustomPlaylist {
             id: "local-pl-1".to_string(),

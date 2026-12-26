@@ -149,6 +149,15 @@ impl LocalStore {
                 format_hint TEXT,
                 downloaded_at INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS play_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                track_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                artist TEXT NOT NULL,
+                thumbnail_url TEXT,
+                played_ms INTEGER NOT NULL,
+                timestamp INTEGER NOT NULL
+            );
             ",
         )?;
         Ok(())
@@ -248,7 +257,8 @@ impl LocalStore {
     pub fn record_play(&self, track: &Track) -> Result<(), StorageError> {
         let json = serde_json::to_string(track)?;
         let now = unix_now();
-        self.conn.lock().execute(
+        let conn = self.conn.lock();
+        conn.execute(
             "INSERT INTO play_history (track_id, json, play_count, last_played)
              VALUES (?1, ?2, 1, ?3)
              ON CONFLICT(track_id) DO UPDATE SET
@@ -257,7 +267,240 @@ impl LocalStore {
                last_played = excluded.last_played",
             params![track.id, json, now],
         )?;
+        let played_ms = i64::from(track.duration_secs) * 1000;
+        let _ = conn.execute(
+            "INSERT INTO play_events (track_id, title, artist, thumbnail_url, played_ms, timestamp)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![track.id, track.title, track.artist, track.thumbnail_url, played_ms, now],
+        );
         Ok(())
+    }
+
+    pub fn get_listening_stats(&self) -> Result<crate::models::ListeningStats, StorageError> {
+        self.get_listening_stats_for_period(crate::models::StatsPeriod::Weekly)
+    }
+
+    pub fn get_listening_stats_for_period(
+        &self,
+        period: crate::models::StatsPeriod,
+    ) -> Result<crate::models::ListeningStats, StorageError> {
+        let now = unix_now();
+        let cutoff: i64 = match period {
+            crate::models::StatsPeriod::Daily => now - 86_400,
+            crate::models::StatsPeriod::Weekly => now - 7 * 86_400,
+            crate::models::StatsPeriod::Monthly => now - 28 * 86_400,
+            crate::models::StatsPeriod::Yearly => now - 365 * 86_400,
+        };
+
+        let conn = self.conn.lock();
+        let total_events_all: i64 = conn
+            .query_row("SELECT COUNT(*) FROM play_events", [], |r| r.get(0))
+            .unwrap_or(0);
+
+        let (total_tracks_played, total_listening_ms): (i64, i64) = conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(played_ms), 0) FROM play_events WHERE timestamp >= ?1 AND played_ms >= 30000",
+                params![cutoff],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap_or((0, 0));
+
+        let mut top_tracks = Vec::new();
+        if total_events_all > 0 {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT track_id, title, artist, thumbnail_url, COUNT(*) as cnt, COALESCE(SUM(played_ms), 0) as ms
+                 FROM play_events WHERE timestamp >= ?1 AND played_ms >= 30000
+                 GROUP BY track_id ORDER BY cnt DESC, ms DESC LIMIT 10",
+            ) {
+                if let Ok(rows) = stmt.query_map(params![cutoff], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, i64>(5)?,
+                    ))
+                }) {
+                    for row in rows.flatten() {
+                        let cnt = row.4.max(1) as u64;
+                        let dur_secs = ((row.5.max(0) as u64) / cnt / 1000) as u32;
+                        top_tracks.push(crate::models::TrackPlayStat {
+                            track: Track {
+                                id: row.0,
+                                title: row.1,
+                                artist: row.2,
+                                artist_id: None,
+                                album: None,
+                                album_id: None,
+                                year: None,
+                                duration_secs: dur_secs,
+                                thumbnail_url: row.3,
+                                is_video: false,
+                                is_explicit: false,
+                            },
+                            play_count: row.4.max(0) as u64,
+                        });
+                    }
+                }
+            }
+        } else if let Ok(mut stmt) = conn.prepare(
+            "SELECT json, play_count FROM play_history ORDER BY play_count DESC, last_played DESC LIMIT 10",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            }) {
+                for row in rows.flatten() {
+                    if let Ok(track) = serde_json::from_str::<Track>(&row.0) {
+                        top_tracks.push(crate::models::TrackPlayStat {
+                            track,
+                            play_count: row.1.max(0) as u64,
+                        });
+                    }
+                }
+            }
+        }
+
+        let mut top_artists = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT artist, COUNT(*) as cnt, COALESCE(SUM(played_ms), 0) as ms
+             FROM play_events WHERE timestamp >= ?1 AND played_ms >= 30000
+             GROUP BY artist ORDER BY cnt DESC, ms DESC LIMIT 10",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![cutoff], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            }) {
+                for row in rows.flatten() {
+                    top_artists.push(crate::models::ArtistPlayStat {
+                        artist: row.0,
+                        play_count: row.1.max(0) as u64,
+                        played_ms: row.2.max(0) as u64,
+                    });
+                }
+            }
+        }
+
+        // Fall back to play_history totals only if play_events table is completely empty (existing installs).
+        let (eff_plays, eff_ms) = if total_events_all == 0 && !top_tracks.is_empty() {
+            let p: u64 = top_tracks.iter().map(|t| t.play_count).sum();
+            let ms: u64 = top_tracks
+                .iter()
+                .map(|t| t.play_count * u64::from(t.track.duration_secs) * 1000)
+                .sum();
+            (p, ms)
+        } else {
+            (total_tracks_played.max(0) as u64, total_listening_ms.max(0) as u64)
+        };
+
+        let mut daily_activity = Vec::new();
+        match period {
+            crate::models::StatsPeriod::Daily => {
+                let labels = ["12 AM", "4 AM", "8 AM", "12 PM", "4 PM", "8 PM"];
+                let base = now - 86_400;
+                for (i, label) in labels.iter().enumerate() {
+                    let b_start = base + (i as i64) * 14_400;
+                    let b_end = b_start + 14_400;
+                    let (cnt, ms): (i64, i64) = conn
+                        .query_row(
+                            "SELECT COUNT(*), COALESCE(SUM(played_ms), 0)
+                             FROM play_events WHERE timestamp >= ?1 AND timestamp < ?2 AND played_ms >= 30000",
+                            params![b_start, b_end],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )
+                        .unwrap_or((0, 0));
+                    daily_activity.push(crate::models::DailyPlayStat {
+                        day_label: (*label).to_string(),
+                        play_count: cnt.max(0) as u64,
+                        played_ms: ms.max(0) as u64,
+                    });
+                }
+            }
+            crate::models::StatsPeriod::Weekly => {
+                for days_ago in (0..7).rev() {
+                    let day_start = ((now / 86_400) - days_ago) * 86_400;
+                    let day_end = day_start + 86_400;
+                    let (cnt, ms): (i64, i64) = conn
+                        .query_row(
+                            "SELECT COUNT(*), COALESCE(SUM(played_ms), 0)
+                             FROM play_events WHERE timestamp >= ?1 AND timestamp < ?2 AND played_ms >= 30000",
+                            params![day_start, day_end],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )
+                        .unwrap_or((0, 0));
+                    let dow = ((day_start / 86_400) + 4).rem_euclid(7);
+                    let label = match dow {
+                        0 => "Sun",
+                        1 => "Mon",
+                        2 => "Tue",
+                        3 => "Wed",
+                        4 => "Thu",
+                        5 => "Fri",
+                        _ => "Sat",
+                    };
+                    daily_activity.push(crate::models::DailyPlayStat {
+                        day_label: label.to_string(),
+                        play_count: cnt.max(0) as u64,
+                        played_ms: ms.max(0) as u64,
+                    });
+                }
+            }
+            crate::models::StatsPeriod::Monthly => {
+                for wk in (0..4).rev() {
+                    let b_end = now - wk * 7 * 86_400;
+                    let b_start = b_end - 7 * 86_400;
+                    let (cnt, ms): (i64, i64) = conn
+                        .query_row(
+                            "SELECT COUNT(*), COALESCE(SUM(played_ms), 0)
+                             FROM play_events WHERE timestamp >= ?1 AND timestamp < ?2 AND played_ms >= 30000",
+                            params![b_start, b_end],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )
+                        .unwrap_or((0, 0));
+                    daily_activity.push(crate::models::DailyPlayStat {
+                        day_label: format!("Wk {}", 4 - wk),
+                        play_count: cnt.max(0) as u64,
+                        played_ms: ms.max(0) as u64,
+                    });
+                }
+            }
+            crate::models::StatsPeriod::Yearly => {
+                let months = [
+                    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov",
+                    "Dec",
+                ];
+                let approx_month_idx = ((now / (30 * 86_400)) % 12) as usize;
+                for m_ago in (0..12).rev() {
+                    let b_end = now - (m_ago as i64) * 30 * 86_400;
+                    let b_start = b_end - 30 * 86_400;
+                    let (cnt, ms): (i64, i64) = conn
+                        .query_row(
+                            "SELECT COUNT(*), COALESCE(SUM(played_ms), 0)
+                             FROM play_events WHERE timestamp >= ?1 AND timestamp < ?2 AND played_ms >= 30000",
+                            params![b_start, b_end],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )
+                        .unwrap_or((0, 0));
+                    let label = months[(approx_month_idx + 12 - m_ago) % 12];
+                    daily_activity.push(crate::models::DailyPlayStat {
+                        day_label: label.to_string(),
+                        play_count: cnt.max(0) as u64,
+                        played_ms: ms.max(0) as u64,
+                    });
+                }
+            }
+        }
+
+        Ok(crate::models::ListeningStats {
+            total_tracks_played: eff_plays,
+            total_listening_ms: eff_ms,
+            top_tracks,
+            top_artists,
+            daily_activity,
+        })
     }
 
     pub fn top_played_tracks(&self, limit: usize) -> Result<Vec<Track>, StorageError> {
@@ -880,6 +1123,7 @@ mod tests {
             duration_secs: 210,
             thumbnail_url: None,
             is_video: false,
+            is_explicit: false,
         };
         store.save_track(&track).expect("save track");
         assert_eq!(store.list_saved_tracks().expect("list").len(), 1);
@@ -954,6 +1198,7 @@ mod tests {
             duration_secs: 180,
             thumbnail_url: None,
             is_video: false,
+            is_explicit: false,
         };
         store.record_play(&track).expect("record play");
         assert_eq!(store.top_played_tracks(5).expect("top played").len(), 1);
@@ -982,6 +1227,7 @@ mod tests {
             duration_secs: 120,
             thumbnail_url: None,
             is_video: false,
+            is_explicit: false,
         };
         let t2 = Track {
             id: "r2".to_string(),
@@ -1052,6 +1298,7 @@ mod tests {
             duration_secs: 201,
             thumbnail_url: None,
             is_video: false,
+            is_explicit: false,
         };
         store
             .save_downloaded_track(&track, "/data/downloads/dl1.audio", 4096, Some("m4a"))

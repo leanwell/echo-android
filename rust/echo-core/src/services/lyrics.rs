@@ -44,6 +44,7 @@ pub struct LyricsFetchOptions {
     pub target_source: Option<LyricsSource>,
     pub custom_title: Option<String>,
     pub custom_artist: Option<String>,
+    pub cache_only: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -159,6 +160,16 @@ impl LyricsService {
             .filter(|s| !s.is_empty())
             .unwrap_or(artist);
 
+        if options.cache_only {
+            if let Ok(Some(cached)) = self.store.get_cached_lyrics(&cache_key(video_id)) {
+                return Ok(LyricsFetchOutcome {
+                    attempts: vec![(cached.source, LyricsSourceAttemptStatus::Found)],
+                    data: Some(cached),
+                });
+            }
+            return Ok(LyricsFetchOutcome::default());
+        }
+
         if let Some(target_src) = options.target_source {
             self.negative_cache.lock().remove(video_id);
             let mut attempts = Vec::new();
@@ -234,10 +245,20 @@ impl LyricsService {
                 attempts.push((pref.source, LyricsSourceAttemptStatus::Skipped));
                 continue;
             }
-            match self
-                .fetch_from_source(pref.source, video_id, search_title, search_artist, duration_secs)
-                .await
-            {
+            let fetch_res = tokio::time::timeout(
+                Duration::from_secs(5),
+                self.fetch_from_source(
+                    pref.source,
+                    video_id,
+                    search_title,
+                    search_artist,
+                    duration_secs,
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| Err(LyricsError::Request("timed out".to_string())));
+
+            match fetch_res {
                 Ok(Some(data)) => {
                     attempts.push((pref.source, LyricsSourceAttemptStatus::Found));
                     if data.sync_kind != SyncKind::Plain {
@@ -393,52 +414,105 @@ impl LyricsService {
         need_translate: bool,
         need_romanize: bool,
     ) -> LyricsData {
-        if !need_translate && !need_romanize {
-            return data;
-        }
-        if data.lines.is_empty() {
+        if (!need_translate && !need_romanize) || data.lines.is_empty() {
             return data;
         }
 
-        for chunk in data.lines.chunks_mut(16) {
-            let joined = chunk
-                .iter()
-                .map(|l| l.text.as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            if let Some((translated, romanized)) =
-                self.google_translate_batch(&joined, target_lang).await
-            {
-                if need_translate {
-                    let t_lines: Vec<&str> = translated.split('\n').collect();
-                    if t_lines.len() == chunk.len() {
-                        for (line, t) in chunk.iter_mut().zip(t_lines) {
-                            let clean = t.trim();
-                            if !clean.is_empty()
-                                && !clean.eq_ignore_ascii_case(line.text.trim())
-                            {
-                                line.translation_text = Some(clean.to_string());
-                            }
+        let _ = tokio::time::timeout(Duration::from_secs(6), async {
+            for chunk in data.lines.chunks_mut(16) {
+                self.enhance_chunk(chunk, target_lang, need_translate, need_romanize)
+                    .await;
+            }
+        })
+        .await;
+        data
+    }
+
+    async fn enhance_chunk(
+        &self,
+        chunk: &mut [LyricLine],
+        target_lang: &str,
+        need_translate: bool,
+        need_romanize: bool,
+    ) {
+        if chunk.is_empty() {
+            return;
+        }
+        let non_empty_indices: Vec<usize> = chunk
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| (!l.text.trim().is_empty()).then_some(i))
+            .collect();
+        if non_empty_indices.is_empty() {
+            return;
+        }
+
+        let joined = non_empty_indices
+            .iter()
+            .map(|&i| chunk[i].text.trim().replace('\n', " "))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let mut trans_ok = !need_translate;
+        let mut roman_ok = !need_romanize;
+
+        if let Some((translated, romanized)) =
+            self.google_translate_batch(&joined, target_lang).await
+        {
+            if need_translate {
+                let t_lines: Vec<&str> = translated.split('\n').collect();
+                if t_lines.len() == non_empty_indices.len() {
+                    for (&idx, t) in non_empty_indices.iter().zip(t_lines) {
+                        let clean = t.trim();
+                        if !clean.is_empty()
+                            && !clean.eq_ignore_ascii_case(chunk[idx].text.trim())
+                        {
+                            chunk[idx].translation_text = Some(clean.to_string());
                         }
                     }
+                    trans_ok = true;
                 }
-                if need_romanize && let Some(rom) = romanized {
+            }
+            if need_romanize {
+                if let Some(rom) = romanized {
                     let r_lines: Vec<&str> = rom.split('\n').collect();
-                    if r_lines.len() == chunk.len() {
-                        for (line, r) in chunk.iter_mut().zip(r_lines) {
+                    if r_lines.len() == non_empty_indices.len() {
+                        for (&idx, r) in non_empty_indices.iter().zip(r_lines) {
                             let clean = r.trim();
-                            if line.romanization_text.is_none()
+                            if chunk[idx].romanization_text.is_none()
                                 && !clean.is_empty()
-                                && !clean.eq_ignore_ascii_case(line.text.trim())
+                                && !clean.eq_ignore_ascii_case(chunk[idx].text.trim())
                             {
-                                line.romanization_text = Some(clean.to_string());
+                                chunk[idx].romanization_text = Some(clean.to_string());
                             }
                         }
+                        roman_ok = true;
                     }
                 }
             }
         }
-        data
+
+        // Resilient fallback: if Google merged/split lines in the batch, bisect down to smaller
+        // chunks (eventually single lines) so valid lines are never silently dropped.
+        if (!trans_ok || !roman_ok) && non_empty_indices.len() > 1 {
+            let mid = chunk.len() / 2;
+            if mid > 0 && mid < chunk.len() {
+                Box::pin(self.enhance_chunk(
+                    &mut chunk[..mid],
+                    target_lang,
+                    !trans_ok,
+                    !roman_ok,
+                ))
+                .await;
+                Box::pin(self.enhance_chunk(
+                    &mut chunk[mid..],
+                    target_lang,
+                    !trans_ok,
+                    !roman_ok,
+                ))
+                .await;
+            }
+        }
     }
 
     async fn google_translate_batch(
@@ -446,20 +520,34 @@ impl LyricsService {
         text: &str,
         target_lang: &str,
     ) -> Option<(String, Option<String>)> {
-        let resp = self
-            .client
-            .get("https://translate.googleapis.com/translate_a/single")
-            .query(&[
-                ("client", "gtx"),
-                ("sl", "auto"),
-                ("tl", target_lang),
-                ("dt", "t"),
-                ("dt", "rm"),
-                ("q", text),
-            ])
-            .send()
-            .await
-            .ok()?;
+        let mut attempt = 0u8;
+        let resp = loop {
+            attempt += 1;
+            let r = self
+                .client
+                .get("https://translate.googleapis.com/translate_a/single")
+                .query(&[
+                    ("client", "gtx"),
+                    ("sl", "auto"),
+                    ("tl", target_lang),
+                    ("dt", "t"),
+                    ("dt", "rm"),
+                    ("q", text),
+                ])
+                .send()
+                .await;
+            match r {
+                Ok(resp) if resp.status().as_u16() == 429 && attempt < 3 => {
+                    let wait_ms = 350u64 * u64::from(attempt);
+                    tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+                }
+                Ok(resp) => break resp,
+                Err(_) if attempt < 2 => {
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                }
+                Err(_) => return None,
+            }
+        };
         if !resp.status().is_success() {
             return None;
         }
@@ -1442,5 +1530,50 @@ mod tests {
                 .iter()
                 .all(|(_, st)| *st == LyricsSourceAttemptStatus::Skipped)
         );
+    }
+
+    #[tokio::test]
+    async fn cache_only_returns_cached_lyrics_and_skips_network_on_miss() {
+        let store = Arc::new(LocalStore::open_in_memory().expect("in-memory store"));
+        let ytm = Arc::new(YouTubeMusicService::new(None).expect("ytm service"));
+        let service = LyricsService::new(Arc::clone(&store), ytm);
+
+        let cached = LyricsData {
+            source: LyricsSource::Lrclib,
+            sync_kind: SyncKind::Line,
+            lines: vec![LyricLine {
+                start_ms: 0,
+                end_ms: 1500,
+                text: "Offline lyric line".to_string(),
+                words: Vec::new(),
+                background_text: None,
+                translation_text: None,
+                romanization_text: None,
+                secondary_voice: false,
+                background_start_ms: None,
+                background_end_ms: None,
+                background_words: Vec::new(),
+            }],
+        };
+        store
+            .put_cached_lyrics(&cache_key("vid_off_hit"), &cached)
+            .expect("store cached lyrics");
+
+        let opts = LyricsFetchOptions {
+            cache_only: true,
+            ..Default::default()
+        };
+        let hit = service
+            .fetch_lyrics_with_options("vid_off_hit", "Title", "Artist", 180, &[], opts.clone())
+            .await
+            .expect("cache-only hit");
+        assert_eq!(hit.data, Some(cached));
+
+        let miss = service
+            .fetch_lyrics_with_options("vid_off_miss", "Title", "Artist", 180, &[], opts)
+            .await
+            .expect("cache-only miss");
+        assert!(miss.data.is_none());
+        assert!(miss.attempts.is_empty());
     }
 }

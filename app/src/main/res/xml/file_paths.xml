@@ -3,4 +3,7 @@
     <cache-path
         name="artwork"
         path="artwork/" />
+    <cache-path
+        name="shared_lyrics"
+        path="shared_lyrics/" />
 </paths>

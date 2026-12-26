@@ -45,6 +45,7 @@ data class Track(
     val artistId: String? = null,
     val albumId: String? = null,
     val isVideo: Boolean = false,
+    val isExplicit: Boolean = false,
 )
 
 data class Album(
@@ -115,10 +116,23 @@ data class ArtistDetailUi(
 sealed interface OverlayState {
     data object None : OverlayState
     data class CardMenuPopup(val track: Track, val anchorOffset: Offset = Offset.Zero) : OverlayState
-    data class ContextMenu(val track: Track, val darkStyle: Boolean = true) : OverlayState
+    data class ContextMenu(
+        val track: Track,
+        val darkStyle: Boolean = true,
+        val playlistId: String? = null,
+        val albumItem: Album? = null,
+    ) : OverlayState
+    data object Profile : OverlayState
+    data object ListeningStats : OverlayState
+    data class ShareLyrics(
+        val track: Track,
+        val lines: List<String>,
+        val initialLineIndex: Int = 0,
+    ) : OverlayState
+    data class ShareSong(val track: Track) : OverlayState
     data object AudioDevices : OverlayState
     data object SearchSheet : OverlayState
-    data object CreatePlaylist : OverlayState
+    data class CreatePlaylist(val initialTrack: Track? = null) : OverlayState
     data class EditPlaylist(val playlistId: String, val currentName: String) : OverlayState
     data class AddToPlaylist(val track: Track) : OverlayState
     data class ErrorDetail(val summary: String, val rawDetail: String) : OverlayState

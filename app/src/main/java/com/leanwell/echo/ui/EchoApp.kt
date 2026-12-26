@@ -47,10 +47,12 @@ import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -59,6 +61,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -242,7 +245,7 @@ fun EchoApp(
         mutableStateOf(if (isInspection) false else GlassConfigPrefs.isTunerUnlocked(context))
     }
     val currentVersionName = remember(context, isInspection) {
-        if (isInspection) "0.1.2" else AppUpdateChecker.installedVersion(context)
+        if (isInspection) "0.2.0" else AppUpdateChecker.installedVersion(context)
     }
     var autoCheckUpdates by remember(context, isInspection) {
         mutableStateOf(if (isInspection) true else UpdatePrefs.isAutoCheckEnabled(context))
@@ -360,12 +363,69 @@ fun EchoApp(
         }
     }
 
-    LaunchedEffect(audioManager) {
+    LaunchedEffect(context, isInspection) {
+        if (!isInspection) {
+            state.rotateMiniPlayerArt = com.leanwell.echo.data.EchoUiPrefs.loadRotateMiniPlayerArt(context)
+            state.syncVolumeWithDevice = com.leanwell.echo.data.EchoUiPrefs.loadSyncVolumeWithDevice(context)
+            state.profileDisplayName = com.leanwell.echo.data.EchoUiPrefs.loadProfileName(context)
+            state.profileAvatarUri = com.leanwell.echo.data.EchoUiPrefs.loadProfileAvatarUri(context)
+            state.profileAvatarColorIndex = com.leanwell.echo.data.EchoUiPrefs.loadProfileAvatarColorIndex(context)
+            state.profileEmoji = com.leanwell.echo.data.EchoUiPrefs.getProfileEmoji(context)
+        }
+    }
+
+    LaunchedEffect(audioManager, state.syncVolumeWithDevice) {
         val am = audioManager ?: return@LaunchedEffect
         val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-        if (max > 0) {
+        if (max > 0 && state.syncVolumeWithDevice) {
             val cur = am.getStreamVolume(AudioManager.STREAM_MUSIC)
             state.setVolumeLevel(cur.toFloat() / max.toFloat())
+        }
+    }
+
+    // Observe hardware volume buttons so in-app slider stays in sync when syncVolumeWithDevice is ON.
+    DisposableEffect(context, audioManager, state.syncVolumeWithDevice, isInspection) {
+        if (isInspection || audioManager == null || !state.syncVolumeWithDevice) {
+            onDispose { }
+        } else {
+            val volumeObserver = object : android.database.ContentObserver(android.os.Handler(android.os.Looper.getMainLooper())) {
+                override fun onChange(selfChange: Boolean) {
+                    val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                    if (max > 0) {
+                        val cur = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                        val level = (cur.toFloat() / max.toFloat()).coerceIn(0f, 1f)
+                        if (kotlin.math.abs(level - state.volume) > 0.005f) {
+                            state.setVolumeLevel(level, updateRust = true)
+                        }
+                    }
+                }
+            }
+            val volumeReceiver = object : android.content.BroadcastReceiver() {
+                override fun onReceive(ctx: Context?, intent: android.content.Intent?) {
+                    if (intent?.action == "android.media.VOLUME_CHANGED_ACTION") {
+                        val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                        if (max > 0) {
+                            val cur = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                            state.setVolumeLevel((cur.toFloat() / max.toFloat()).coerceIn(0f, 1f), updateRust = true)
+                        }
+                    }
+                }
+            }
+            runCatching {
+                context.contentResolver.registerContentObserver(
+                    android.provider.Settings.System.CONTENT_URI,
+                    true,
+                    volumeObserver,
+                )
+                context.registerReceiver(
+                    volumeReceiver,
+                    android.content.IntentFilter("android.media.VOLUME_CHANGED_ACTION"),
+                )
+            }
+            onDispose {
+                runCatching { context.contentResolver.unregisterContentObserver(volumeObserver) }
+                runCatching { context.unregisterReceiver(volumeReceiver) }
+            }
         }
     }
 
@@ -397,6 +457,27 @@ fun EchoApp(
                 else -> Unit
             }
         }
+    }
+
+    var settingsSheetOpen by remember { mutableStateOf(false) }
+    var detailSheetOpen by remember { mutableStateOf(false) }
+    var savedArtistIds by remember(context, isInspection) {
+        mutableStateOf(
+            if (isInspection) emptySet()
+            else com.leanwell.echo.data.EchoUiPrefs.getSavedArtistIds(context),
+        )
+    }
+    var savedArtistsList by remember(context, isInspection) {
+        mutableStateOf(
+            if (isInspection) emptyList()
+            else com.leanwell.echo.data.EchoUiPrefs.getSavedArtists(context),
+        )
+    }
+    var allowExplicitContent by remember(context, isInspection) {
+        mutableStateOf(
+            if (isInspection) true
+            else com.leanwell.echo.data.EchoUiPrefs.loadAllowExplicit(context),
+        )
     }
 
     LaunchedEffect(isAppVisible, autoCheckUpdates, isInspection) {
@@ -734,17 +815,28 @@ fun EchoApp(
     }
 
     var topBarVisible by remember { mutableStateOf(true) }
+    val densityLocal = LocalDensity.current
     LaunchedEffect(state.currentTab, state.openAlbum?.id, state.openArtist?.id) {
         topBarVisible = true
     }
-    val topBarScrollConnection = remember {
+    val topBarScrollConnection = remember(densityLocal) {
+        val hideThresholdPx = with(densityLocal) { 48.dp.toPx() }
+        val showThresholdPx = with(densityLocal) { 28.dp.toPx() }
+        var accumulatedDy = 0f
         object : NestedScrollConnection {
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
                 if (source == NestedScrollSource.UserInput && abs(available.y) > abs(available.x)) {
-                    if (available.y < -6f && topBarVisible) {
+                    val dy = available.y
+                    if ((dy < 0f && accumulatedDy > 0f) || (dy > 0f && accumulatedDy < 0f)) {
+                        accumulatedDy = 0f
+                    }
+                    accumulatedDy += dy
+                    if (accumulatedDy <= -hideThresholdPx && topBarVisible) {
                         topBarVisible = false
-                    } else if (available.y > 6f && !topBarVisible) {
+                        accumulatedDy = 0f
+                    } else if (accumulatedDy >= showThresholdPx && !topBarVisible) {
                         topBarVisible = true
+                        accumulatedDy = 0f
                     }
                 }
                 return Offset.Zero
@@ -758,7 +850,7 @@ fun EchoApp(
             .fillMaxSize()
             .background(EchoColors.Black),
     ) {
-        // 1. SOURCE LAYER for mainState (NO echoLiquid(mainState) inside this subtree!)
+        // 1. SOURCE LAYER for mainState (pure #000000 per 12-26-26-ui Color Pallete)
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -768,18 +860,7 @@ fun EchoApp(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color(0xFF161124)),
-            )
-            Image(
-                painter = painterResource(R.drawable.art_bg_mesh),
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize(),
-            )
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color(0x38161124)),
+                    .background(EchoColors.Black),
             )
             if (shadersEnabled &&
                 effectiveShaderSettings.enabled &&
@@ -812,6 +893,22 @@ fun EchoApp(
                     } else {
                         null
                     },
+                    onRenamePlaylistClick = if (openAlbum.id.startsWith("local-pl-")) {
+                        {
+                            state.overlay = OverlayState.EditPlaylist(openAlbum.id, openAlbum.title)
+                        }
+                    } else {
+                        null
+                    },
+                    onDeletePlaylistClick = if (openAlbum.id.startsWith("local-pl-")) {
+                        {
+                            state.deletePlaylist(openAlbum.id)
+                            activeToast = "Deleted \"${openAlbum.title}\""
+                        }
+                    } else {
+                        null
+                    },
+                    onBottomSheetVisibilityChange = { open -> detailSheetOpen = open },
                     onPlayAlbum = {
                         state.playCollection(
                             tracks = openAlbum.tracks,
@@ -840,7 +937,10 @@ fun EchoApp(
                         )
                     },
                     onTrackMoreClick = { track ->
-                        state.overlay = OverlayState.ContextMenu(track)
+                        state.overlay = OverlayState.ContextMenu(
+                            track = track,
+                            playlistId = openAlbum.id.takeIf { it.startsWith("local-pl-") },
+                        )
                     },
                     onAddAllToQueue = {
                         state.addTracksToQueue(openAlbum.tracks)
@@ -864,7 +964,27 @@ fun EchoApp(
                     onCancelDownload = { trackId -> state.cancelDownload(trackId) },
                     onDownloadAllClick = if (openAlbum.id.startsWith("local-pl-")) {
                         {
-                            state.downloadTracks(openAlbum.tracks)
+                            val pending = openAlbum.tracks.count {
+                                isValidYtmVideoId(it.id) &&
+                                    it.id !in state.downloadedTrackIds &&
+                                    it.id !in state.downloadingTrackIds
+                            }
+                            if (pending > 0) {
+                                state.downloadTracks(openAlbum.tracks)
+                                activeToast = "Downloading $pending songs for offline…"
+                            } else {
+                                activeToast = "All songs already downloaded"
+                            }
+                        }
+                    } else {
+                        null
+                    },
+                    onRemoveAllDownloadsClick = if (openAlbum.id.startsWith("local-pl-")) {
+                        {
+                            val removed = state.removeDownloadedTracks(openAlbum.tracks)
+                            if (removed > 0) {
+                                activeToast = "Removed $removed songs from offline"
+                            }
                         }
                     } else {
                         null
@@ -874,6 +994,18 @@ fun EchoApp(
                             state.moveDownloadedTrack(fromIdx, toIdx) { ordered ->
                                 if (!isInspection) {
                                     DownloadsOrderPrefs.saveOrder(context, ordered)
+                                }
+                            }
+                        }
+                    } else if (openAlbum.id.startsWith("local-pl-")) {
+                        { fromIdx, toIdx ->
+                            state.moveOpenPlaylistTrack(fromIdx, toIdx) { ordered ->
+                                if (!isInspection) {
+                                    com.leanwell.echo.data.EchoUiPrefs.savePlaylistTrackOrder(
+                                        context = context,
+                                        playlistId = openAlbum.id,
+                                        orderedIds = ordered,
+                                    )
                                 }
                             }
                         }
@@ -909,6 +1041,19 @@ fun EchoApp(
                     artist = openArtist,
                     isLoading = state.openArtistLoading,
                     shadersEnabled = shadersEnabled,
+                    isArtistSaved = openArtist.id in savedArtistIds,
+                    onToggleSaveArtist = {
+                        val nowSaved = com.leanwell.echo.data.EchoUiPrefs.toggleSavedArtist(
+                            context = context,
+                            artistId = openArtist.id,
+                            artistName = openArtist.name,
+                            thumbnailUrl = openArtist.thumbnailUrl,
+                        )
+                        savedArtistIds = com.leanwell.echo.data.EchoUiPrefs.getSavedArtistIds(context)
+                        savedArtistsList = com.leanwell.echo.data.EchoUiPrefs.getSavedArtists(context)
+                        activeToast = if (nowSaved) "Saved ${openArtist.name}" else "Removed ${openArtist.name}"
+                    },
+                    onBottomSheetVisibilityChange = { open -> detailSheetOpen = open },
                     onPlayTopSongs = {
                         state.playCollection(
                             tracks = openArtist.tracks,
@@ -936,7 +1081,10 @@ fun EchoApp(
                         )
                     },
                     onTrackMoreClick = { track ->
-                        state.overlay = OverlayState.ContextMenu(track)
+                        state.overlay = OverlayState.ContextMenu(
+                            track = track,
+                            playlistId = null,
+                        )
                     },
                     onAlbumClick = { alb ->
                         state.openAlbumDetail(alb, coroutineScope)
@@ -983,6 +1131,10 @@ fun EchoApp(
                                 it.toArtistSummary()
                             }.orEmpty()
 
+                            val showHomeShader = shadersEnabled &&
+                                effectiveShaderSettings.enabled &&
+                                effectiveShaderSettings.showOnBrowsePages &&
+                                shaderEngine.hasTexture
                             HomeScreen(
                                 topPicks = homePicks,
                                 recentRow1 = recentRow,
@@ -990,6 +1142,7 @@ fun EchoApp(
                                 isTrackSaved = state::isTrackSaved,
                                 isLoading = homeLoading,
                                 glassTopPicks = effectiveShaderSettings.glassTopPicks,
+                                showBrowseShader = showHomeShader,
                                 discoverLatest = discoverLatest,
                                 discoverArtists = discoverArtists,
                                 onRefresh = if (repository != null) {
@@ -1052,6 +1205,11 @@ fun EchoApp(
                                 onCardLongClick = { item ->
                                     state.overlay = OverlayState.ContextMenu(item)
                                 },
+                                profileDisplayName = state.profileDisplayName,
+                                profileAvatarColorIndex = state.profileAvatarColorIndex,
+                                profileAvatarUri = state.profileAvatarUri,
+                                profileEmoji = state.profileEmoji,
+                                onProfileClick = { state.overlay = OverlayState.Profile },
                             )
                         }
 
@@ -1107,8 +1265,22 @@ fun EchoApp(
                                     } else if (item.id.startsWith("local-pl-")) {
                                         val pl = savedSnap?.customPlaylists?.firstOrNull { it.id == item.id }
                                         if (pl != null) {
+                                            val rawAlbum = pl.toUiAlbum(state.rustSavedTrackIdSet)
+                                            val savedOrder = if (isInspection) {
+                                                emptyList()
+                                            } else {
+                                                com.leanwell.echo.data.EchoUiPrefs.loadPlaylistTrackOrder(
+                                                    context,
+                                                    pl.id,
+                                                )
+                                            }
+                                            state.setInitialPlaylistOrder(pl.id, savedOrder)
+                                            val orderedTracks = com.leanwell.echo.data.EchoUiPrefs.applyTrackOrder(
+                                                tracks = rawAlbum.tracks,
+                                                orderedIds = savedOrder,
+                                            )
                                             state.openAlbumDetail(
-                                                pl.toUiAlbum(state.rustSavedTrackIdSet),
+                                                rawAlbum.copy(tracks = orderedTracks),
                                                 coroutineScope,
                                             )
                                         }
@@ -1127,7 +1299,7 @@ fun EchoApp(
                                     }
                                 },
                                 onCreatePlaylistClick = if (repository != null) {
-                                    { state.overlay = OverlayState.CreatePlaylist }
+                                    { state.overlay = OverlayState.CreatePlaylist() }
                                 } else {
                                     null
                                 },
@@ -1135,8 +1307,30 @@ fun EchoApp(
                                 downloadedCoverUrl = state.downloadedTracks
                                     .firstOrNull { !it.thumbnailUrl.isNullOrBlank() }
                                     ?.thumbnailUrl,
+                                downloadedTracks = state.downloadedTracks,
                                 onOpenDownloads = state::openDownloads,
+                                onGenreClick = { genre ->
+                                    if (backendSnapshot?.offlineMode == true) {
+                                        activeToast = "Offline Mode is on — genre radio requires internet"
+                                    } else if (repository != null) {
+                                        repository.playGenreRadio(genre)
+                                        activeToast = "Starting $genre radio…"
+                                    }
+                                },
+                                savedArtists = savedArtistsList,
+                                onArtistClick = { artist ->
+                                    if (backendSnapshot?.offlineMode == true) {
+                                        activeToast = "Offline Mode is on — cannot load online artist pages"
+                                    } else if (artist.id.isNotBlank()) {
+                                        state.openArtistDetail(artist, coroutineScope)
+                                    } else {
+                                        state.currentTab = NavTab.Search
+                                        repository?.submitSearch(artist.name)
+                                        activeToast = "Searching ${artist.name}…"
+                                    }
+                                },
                                 glassTopPicks = effectiveShaderSettings.glassTopPicks,
+                                shadersEnabled = shadersEnabled,
                                 onToggleSave = { item ->
                                     if (repository != null && item.albumId == item.id) {
                                         repository.toggleSaveAlbum(item.toRustAlbumItem())
@@ -1150,12 +1344,25 @@ fun EchoApp(
                                 onCardLongClick = { item ->
                                     state.overlay = OverlayState.ContextMenu(item)
                                 },
+                                profileDisplayName = state.profileDisplayName,
+                                profileAvatarColorIndex = state.profileAvatarColorIndex,
+                                profileAvatarUri = state.profileAvatarUri,
+                                profileEmoji = state.profileEmoji,
+                                onProfileClick = { state.overlay = OverlayState.Profile },
                             )
                         }
 
                         NavTab.Search -> SearchTabScreen(
                             repository = repository,
                             backendSnapshot = backendSnapshot,
+                            offlineMode = backendSnapshot?.offlineMode == true,
+                            allowExplicitContent = allowExplicitContent,
+                            profileDisplayName = state.profileDisplayName,
+                            profileAvatarColorIndex = state.profileAvatarColorIndex,
+                            profileAvatarUri = state.profileAvatarUri,
+                            profileEmoji = state.profileEmoji,
+                            onProfileClick = { state.overlay = OverlayState.Profile },
+                            onToast = { msg -> activeToast = msg },
                             onSelectTrack = { track ->
                                 state.playTrack(track, expand = true, source = "Search")
                             },
@@ -1179,6 +1386,13 @@ fun EchoApp(
                                 sections = state.settingsSections,
                                 expandedIds = state.expandedSettingsIds,
                                 toggles = state.settingsToggles,
+                                allowExplicitContent = allowExplicitContent,
+                                onToggleAllowExplicitContent = { enabled ->
+                                    allowExplicitContent = enabled
+                                    if (!isInspection) {
+                                        com.leanwell.echo.data.EchoUiPrefs.saveAllowExplicit(context, enabled)
+                                    }
+                                },
                                 onToggleExpand = { id ->
                                     val cur = state.expandedSettingsIds[id] ?: false
                                     state.expandedSettingsIds[id] = !cur
@@ -1321,6 +1535,33 @@ fun EchoApp(
                                         triggerUpdateCheck(manual = false)
                                     }
                                 },
+                                rotateMiniPlayerArt = state.rotateMiniPlayerArt,
+                                onRotateMiniPlayerArtChange = { enabled ->
+                                    state.rotateMiniPlayerArt = enabled
+                                    if (!isInspection) {
+                                        com.leanwell.echo.data.EchoUiPrefs.saveRotateMiniPlayerArt(context, enabled)
+                                    }
+                                },
+                                syncVolumeWithDevice = state.syncVolumeWithDevice,
+                                onSyncVolumeWithDeviceChange = { enabled ->
+                                    state.syncVolumeWithDevice = enabled
+                                    if (!isInspection) {
+                                        com.leanwell.echo.data.EchoUiPrefs.saveSyncVolumeWithDevice(context, enabled)
+                                    }
+                                    if (enabled && audioManager != null) {
+                                        val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                                        if (max > 0) {
+                                            val cur = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                                            state.setVolumeLevel(cur.toFloat() / max.toFloat())
+                                        }
+                                    }
+                                },
+                                profileDisplayName = state.profileDisplayName,
+                                profileAvatarColorIndex = state.profileAvatarColorIndex,
+                                profileAvatarUri = state.profileAvatarUri,
+                                profileEmoji = state.profileEmoji,
+                                onProfileClick = { state.overlay = OverlayState.Profile },
+                                onBottomSheetVisibilityChange = { open -> settingsSheetOpen = open },
                                 onToggleHideUpdateNotifications = { hidden ->
                                     hideUpdateNotifications = hidden
                                     if (!isInspection) {
@@ -1366,9 +1607,9 @@ fun EchoApp(
             }
         }
 
-        // 2. SIBLING CHROME: Top bar & Floating Bottom Dock (slides below screen when player opens)
+        // 2. SIBLING CHROME: Detail-only Top bar (echo logo removed from main tabs per 12-26-26-ui)
         AnimatedVisibility(
-            visible = !state.isPlayerExpanded && topBarVisible,
+            visible = !state.isPlayerExpanded && topBarVisible && (state.openAlbum != null || state.openArtist != null),
             enter = slideInVertically(
                 tween(durationMillis = 220, easing = FastOutSlowInEasing),
             ) { -it } + fadeIn(tween(180)),
@@ -1379,10 +1620,13 @@ fun EchoApp(
         ) {
             EchoTopBar(
                 liquidState = mainState,
-                showBack = state.openAlbum != null || state.openArtist != null,
+                showBack = true,
                 shadersEnabled = shadersEnabled,
                 onBackClick = state::closeDetailScreen,
                 onSearchClick = { state.overlay = OverlayState.SearchSheet },
+                profileDisplayName = state.profileDisplayName,
+                profileAvatarColorIndex = state.profileAvatarColorIndex,
+                onProfileClick = { state.overlay = OverlayState.Profile },
             )
         }
 
@@ -1392,7 +1636,7 @@ fun EchoApp(
                 .align(Alignment.TopCenter)
                 .zIndex(25f)
                 .statusBarsPadding()
-                .padding(top = 60.dp, start = 20.dp, end = 20.dp),
+                .padding(top = 8.dp, start = 16.dp, end = 16.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -1417,70 +1661,133 @@ fun EchoApp(
                     )
                 }
             }
-            AnimatedVisibility(visible = activeToast != null) {
+            AnimatedVisibility(
+                visible = activeToast != null,
+                enter = slideInVertically(tween(220, easing = FastOutSlowInEasing)) { -it } + fadeIn(tween(180)),
+                exit = slideOutVertically(tween(160, easing = FastOutSlowInEasing)) { -it } + fadeOut(tween(140)),
+            ) {
                 activeToast?.let { msg ->
-                    Box(
-                        modifier = Modifier
-                            .echoLiquid(
-                                state = mainState,
-                                target = GlassTarget.Popup,
-                                shape = RoundedCornerShape(20.dp),
-                                enabled = shadersEnabled,
-                            )
-                            .border(1.dp, EchoColors.GlassBorder, RoundedCornerShape(20.dp))
-                            .padding(horizontal = 16.dp, vertical = 8.dp),
-                    ) {
-                        Text(
-                            text = msg,
-                            style = EchoTextStyles.MiniPlayerArtist,
-                            color = EchoColors.White,
-                            maxLines = 1,
+                    val isErr = msg.contains("fail", ignoreCase = true) || msg.contains("error", ignoreCase = true) || msg.contains("invalid", ignoreCase = true)
+                    val toastShape = RoundedCornerShape(50)
+                    val toastBgState = rememberLiquidState()
+                    Box {
+                        Box(
+                            modifier = Modifier
+                                .matchParentSize()
+                                .liquefiable(toastBgState)
+                                .clip(toastShape)
+                                .background(Color.Black.copy(alpha = 0.55f)),
                         )
+                        Row(
+                            modifier = Modifier
+                                .echoLiquid(
+                                    state = toastBgState,
+                                    target = GlassTarget.ButtonBg,
+                                    shape = toastShape,
+                                    enabled = shadersEnabled,
+                                )
+                                .padding(horizontal = 16.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                painter = painterResource(if (isErr) R.drawable.ic_figma_close else R.drawable.ic_check),
+                                contentDescription = null,
+                                tint = EchoColors.White,
+                                modifier = Modifier.size(15.dp),
+                            )
+                            Text(
+                                text = msg,
+                                style = EchoTextStyles.MiniPlayerArtist.copy(
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                ),
+                                color = EchoColors.White,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                 }
             }
 
-            AnimatedVisibility(visible = errorBanner != null && !state.isPlayerExpanded) {
+            AnimatedVisibility(
+                visible = errorBanner != null && !state.isPlayerExpanded,
+                enter = slideInVertically(tween(220, easing = FastOutSlowInEasing)) { -it } + fadeIn(tween(180)),
+                exit = slideOutVertically(tween(160, easing = FastOutSlowInEasing)) { -it } + fadeOut(tween(140)),
+            ) {
                 errorBanner?.let { banner ->
+                    val bannerShape = RoundedCornerShape(26.dp)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .echoLiquid(
-                                state = mainState,
-                                target = GlassTarget.Popup,
-                                shape = RoundedCornerShape(14.dp),
-                                enabled = shadersEnabled,
-                            )
-                            .border(1.dp, Color(0x66FF5E5E), RoundedCornerShape(14.dp))
+                            .clip(bannerShape)
+                            .background(Color(0xF21C1C1E))
+                            .border(0.6.dp, Color.White.copy(alpha = 0.14f), bannerShape)
                             .clickable {
                                 state.overlay = OverlayState.ErrorDetail(banner.summary, banner.rawDetail)
                             }
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                            .padding(horizontal = 14.dp, vertical = 11.dp),
                         verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        Text(
-                            text = banner.summary,
-                            style = EchoTextStyles.MiniPlayerArtist,
-                            color = EchoColors.White,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Text(
-                            text = "Dismiss",
-                            style = EchoTextStyles.MiniPlayerArtist.copy(fontWeight = FontWeight.SemiBold),
-                            color = EchoColors.TextSecondary,
+                        Box(
                             modifier = Modifier
-                                .clickable { repository?.dismissErrorBanner() }
-                                .padding(start = 10.dp),
-                        )
+                                .size(28.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xFFFB2C48)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_figma_close),
+                                contentDescription = null,
+                                tint = EchoColors.White,
+                                modifier = Modifier.size(13.dp),
+                            )
+                        }
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(1.dp),
+                        ) {
+                            Text(
+                                text = banner.summary,
+                                style = EchoTextStyles.MiniPlayerArtist.copy(
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                ),
+                                color = EchoColors.White,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = "Tap for details",
+                                style = EchoTextStyles.MiniPlayerArtist.copy(fontSize = 11.sp),
+                                color = EchoColors.TextSecondary,
+                                maxLines = 1,
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(26.dp)
+                                .clip(CircleShape)
+                                .background(Color.White.copy(alpha = 0.12f))
+                                .clickable { repository?.dismissErrorBanner() },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_figma_close),
+                                contentDescription = "Dismiss",
+                                tint = EchoColors.White.copy(alpha = 0.85f),
+                                modifier = Modifier.size(11.dp),
+                            )
+                        }
                     }
                 }
             }
         }
 
         AnimatedVisibility(
-            visible = !state.isPlayerExpanded,
+            visible = !state.isPlayerExpanded && !settingsSheetOpen && !detailSheetOpen,
             enter = slideInVertically(
                 animationSpec = tween(
                     durationMillis = 260,
@@ -1510,7 +1817,7 @@ fun EchoApp(
                     modifier = bottomDockModifier,
                 )
             } else {
-                val durMs = (track.durationSecs.coerceAtLeast(1) * 1000L)
+                val durMs = if (state.durationMs > 1_500L) state.durationMs else (track.durationSecs.coerceAtLeast(1) * 1000L)
                 val progress = (state.positionMs.toFloat() / durMs.toFloat()).coerceIn(0f, 1f)
                 val dockGap by animateDpAsState(
                     targetValue = if (state.miniPlayerExpandedPill) 6.dp else 10.dp,
@@ -1577,6 +1884,7 @@ fun EchoApp(
                                 progress = progress,
                                 isPlaying = state.isPlaying,
                                 shadersEnabled = shadersEnabled,
+                                rotateArt = state.rotateMiniPlayerArt,
                                 onClick = { state.miniPlayerExpandedPill = true },
                             )
                         }
@@ -1610,6 +1918,7 @@ fun EchoApp(
                 repeatActive = state.isRepeat,
                 repeatMode = state.repeatMode,
                 shuffleActive = state.isShuffle,
+                actualDurationMs = state.durationMs,
                 volume = state.volume,
                 translateActive = state.translateActive,
                 lyricSourceLabel = state.lyricSourceLabel,
@@ -1689,11 +1998,15 @@ fun EchoApp(
                 onToggleShuffle = state::toggleShuffle,
                 onVolumeChange = { level ->
                     state.setVolumeLevel(level)
-                    syncAudioManagerVolume(level)
+                    if (state.syncVolumeWithDevice) {
+                        syncAudioManagerVolume(level)
+                    }
                 },
                 onToggleMute = {
                     state.toggleMute()
-                    syncAudioManagerVolume(state.volume)
+                    if (state.syncVolumeWithDevice) {
+                        syncAudioManagerVolume(state.volume)
+                    }
                 },
                 onToggleTranslate = {
                     if (repository != null && snapForPlayer != null) {
@@ -1705,11 +2018,8 @@ fun EchoApp(
                                 romanizeLyrics = next,
                             ),
                         )
+                        // Rust update_settings now enhances in-memory lyrics in place without discarding cache.
                         repository.updateSettings(appCfg)
-                        repository.fetchLyricsForCurrent(
-                            forceRefresh = false,
-                            targetSource = snapForPlayer.lyrics?.source,
-                        )
                     } else {
                         state.translateActive = !state.translateActive
                     }
@@ -1723,7 +2033,11 @@ fun EchoApp(
                 },
                 onSelectLyricSource = { state.lyricSourceLabel = it },
                 onSelectLyricsSourceEnum = { sourceEnum ->
-                    repository?.fetchLyricsForCurrent(forceRefresh = true, targetSource = sourceEnum)
+                    if (backendSnapshot?.offlineMode == true) {
+                        activeToast = "Offline Mode — showing cached lyrics only"
+                    } else {
+                        repository?.fetchLyricsForCurrent(forceRefresh = true, targetSource = sourceEnum)
+                    }
                 },
                 onOffsetChange = { newOffsetMs ->
                     repository?.setLyricsOffsetMs(newOffsetMs)
@@ -1735,11 +2049,37 @@ fun EchoApp(
                         )
                     }
                 },
-                onToggleYtm = { state.ytmInstrumentalActive = !state.ytmInstrumentalActive },
-                onSelectKaraokeMode = { state.ytmInstrumentalActive = it },
+                onToggleYtm = {
+                    val next = !state.ytmInstrumentalActive
+                    state.ytmInstrumentalActive = next
+                    if (repository != null && snapForPlayer != null) {
+                        val method = if (next) KaraokeMethod.YTM_INSTRUMENTAL else KaraokeMethod.HARD_PHASE_CANCEL
+                        repository.updateKaraoke(
+                            snapForPlayer.karaokeSettings.copy(
+                                enabled = next,
+                                method = method,
+                            ),
+                        )
+                    }
+                },
+                onSelectKaraokeMode = { useYtm ->
+                    state.ytmInstrumentalActive = useYtm
+                    if (repository != null && snapForPlayer != null) {
+                        repository.updateKaraoke(
+                            snapForPlayer.karaokeSettings.copy(
+                                enabled = true,
+                                method = if (useYtm) KaraokeMethod.YTM_INSTRUMENTAL else snapForPlayer.karaokeSettings.fallbackDsp.let {
+                                    if (it == uniffi.echo_core.KaraokeDspFallback.SPECTRAL_CENTER) KaraokeMethod.SPECTRAL_CENTER else KaraokeMethod.HARD_PHASE_CANCEL
+                                },
+                            ),
+                        )
+                    }
+                },
                 onSelectKaraokeMethod = { method ->
                     if (repository != null && snapForPlayer != null) {
-                        val nextCfg = snapForPlayer.karaokeSettings.copy(method = method)
+                        val nextCfg = snapForPlayer.karaokeSettings.copy(enabled = true, method = method)
+                        state.karaokeActive = true
+                        state.ytmInstrumentalActive = method == KaraokeMethod.YTM_INSTRUMENTAL
                         repository.updateKaraoke(nextCfg)
                     }
                 },
@@ -1764,6 +2104,13 @@ fun EchoApp(
                     }
                 },
                 onSeekToMs = state::seekToMs,
+                onShareLyrics = { initialIdx, allLines ->
+                    state.overlay = OverlayState.ShareLyrics(
+                        track = activeTrack,
+                        lines = allLines,
+                        initialLineIndex = initialIdx,
+                    )
+                },
                 modifier = Modifier.liquefiable(mainState),
             )
         }
@@ -1784,15 +2131,16 @@ fun EchoApp(
                             fadeIn(tween(180))
                     is OverlayState.CardMenuPopup,
                     is OverlayState.ContextMenu,
+                    OverlayState.Profile,
+                    OverlayState.ListeningStats,
+                    is OverlayState.ShareLyrics,
+                    is OverlayState.ShareSong,
                     OverlayState.AudioDevices,
-                    OverlayState.CreatePlaylist,
+                    is OverlayState.CreatePlaylist,
                     is OverlayState.EditPlaylist,
                     is OverlayState.AddToPlaylist,
                     is OverlayState.ErrorDetail ->
-                        scaleIn(
-                            initialScale = 0.92f,
-                            animationSpec = EchoMotion.SpatialFloatSpring,
-                        ) +
+                        slideInVertically(EchoMotion.SpatialIntOffsetSpring) { it / 6 } +
                             fadeIn(tween(180))
                 }
                 val exit = when (initialState) {
@@ -1803,12 +2151,16 @@ fun EchoApp(
                             fadeOut(tween(130))
                     is OverlayState.CardMenuPopup,
                     is OverlayState.ContextMenu,
+                    OverlayState.Profile,
+                    OverlayState.ListeningStats,
+                    is OverlayState.ShareLyrics,
+                    is OverlayState.ShareSong,
                     OverlayState.AudioDevices,
-                    OverlayState.CreatePlaylist,
+                    is OverlayState.CreatePlaylist,
                     is OverlayState.EditPlaylist,
                     is OverlayState.AddToPlaylist,
                     is OverlayState.ErrorDetail ->
-                        scaleOut(targetScale = 0.94f) + fadeOut(tween(130))
+                        slideOutVertically(tween(160)) { it / 6 } + fadeOut(tween(130))
                 }
                 enter.togetherWith(exit).using(SizeTransform(clip = false))
             },
@@ -1817,52 +2169,200 @@ fun EchoApp(
                 OverlayState.None -> Unit
 
                 is OverlayState.CardMenuPopup -> {
-                    val density = LocalDensity.current
-                    BoxWithConstraints(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                                onClick = { state.overlay = OverlayState.None },
-                            ),
-                    ) {
-                        val popupWidthPx = with(density) { 136.dp.roundToPx() }
-                        val popupHeightPx = with(density) { 104.dp.roundToPx() }
-                        val marginPx = with(density) { 12.dp.roundToPx() }
-                        val maxX = (constraints.maxWidth - popupWidthPx - marginPx).coerceAtLeast(marginPx)
-                        val maxY = (constraints.maxHeight - popupHeightPx - marginPx).coerceAtLeast(marginPx)
-                        val xPx = (ov.anchorOffset.x.roundToInt() - popupWidthPx / 2).coerceIn(marginPx, maxX)
-                        val yPx = (ov.anchorOffset.y.roundToInt() - popupHeightPx - marginPx / 2).coerceIn(marginPx, maxY)
-
-                        MenuPopup(
-                            liquidState = mainState,
-                            isSaved = state.isTrackSaved(ov.track),
-                            shadersEnabled = shadersEnabled,
-                            isDownloaded = state.isTrackDownloaded(ov.track),
-                            isDownloading = state.isTrackDownloading(ov.track),
-                            onSave = {
-                                state.toggleSaveTrack(ov.track)
-                                state.overlay = OverlayState.None
-                            },
-                            onAddToQueue = {
-                                state.addToQueue(ov.track)
-                                state.overlay = OverlayState.None
-                            },
-                            onAddToPlaylist = {
-                                state.overlay = OverlayState.AddToPlaylist(ov.track)
-                            },
-                            onDownload = if (repository != null && isValidYtmVideoId(ov.track.id)) {
-                                {
-                                    state.toggleDownloadTrack(ov.track)
-                                    state.overlay = OverlayState.None
-                                }
+                    val isCollection = ov.track.isPlaylist || (ov.track.albumId != null && ov.track.albumId == ov.track.id)
+                    ContextMenuSheet(
+                        liquidState = mainState,
+                        track = ov.track,
+                        isSaved = if (isCollection) {
+                            state.isAlbumSaved(
+                                com.leanwell.echo.model.Album(
+                                    id = ov.track.id,
+                                    title = ov.track.title,
+                                    artist = ov.track.artist,
+                                    year = ov.track.year ?: "",
+                                    tracks = emptyList(),
+                                    thumbnailUrl = ov.track.thumbnailUrl,
+                                    isPlaylist = ov.track.isPlaylist,
+                                ),
+                            )
+                        } else {
+                            state.isTrackSaved(ov.track)
+                        },
+                        shadersEnabled = shadersEnabled,
+                        isDownloaded = state.isTrackDownloaded(ov.track),
+                        isDownloading = state.isTrackDownloading(ov.track),
+                        isCollectionItem = isCollection,
+                        onDownloadClick = if (!isCollection && repository != null && isValidYtmVideoId(ov.track.id)) {
+                            { state.toggleDownloadTrack(ov.track) }
+                        } else {
+                            null
+                        },
+                        onDismiss = { state.overlay = OverlayState.None },
+                        onPlay = {
+                            if (isCollection) {
+                                state.openAlbumDetail(
+                                    ov.track.toRustAlbumItem().toUiAlbum(state.rustSavedAlbumIdSet),
+                                    coroutineScope,
+                                )
                             } else {
-                                null
-                            },
-                            modifier = Modifier.offset { IntOffset(xPx, yPx) },
+                                state.playTrack(ov.track, expand = true)
+                            }
+                        },
+                        onPlayNext = { state.playNextUp(ov.track) },
+                        onToggleSave = {
+                            if (isCollection) {
+                                repository?.toggleSaveAlbum(ov.track.toRustAlbumItem())
+                            } else {
+                                state.toggleSaveTrack(ov.track)
+                            }
+                        },
+                        onAddToQueue = {
+                            state.addToQueue(ov.track)
+                            state.overlay = OverlayState.None
+                        },
+                        onAddToPlaylist = {
+                            state.overlay = OverlayState.AddToPlaylist(ov.track)
+                        },
+                        onCreateStation = {
+                            repository?.setRadioEnabled(true)
+                            state.autoPlayEnabled = true
+                            state.playTrack(ov.track, expand = true, source = "Radio")
+                        },
+                        onGoToArtist = if (!isCollection && ov.track.artist.isNotBlank()) {
+                            {
+                                val artId = ov.track.artistId?.takeIf { it.isNotBlank() }
+                                if (artId != null) {
+                                    state.openArtistDetail(
+                                        ArtistSummary(id = artId, name = ov.track.artist),
+                                        coroutineScope,
+                                    )
+                                } else {
+                                    state.overlay = OverlayState.None
+                                    state.currentTab = NavTab.Search
+                                    repository?.submitSearch(ov.track.artist)
+                                    activeToast = "Searching ${ov.track.artist}…"
+                                }
+                            }
+                        } else {
+                            null
+                        },
+                        onGoToAlbum = if (!isCollection && !ov.track.albumId.isNullOrBlank()) {
+                            {
+                                val albId = ov.track.albumId
+                                state.openAlbumDetail(
+                                    com.leanwell.echo.model.Album(
+                                        id = albId,
+                                        title = ov.track.album?.takeIf { it.isNotBlank() } ?: ov.track.title,
+                                        artist = ov.track.artist,
+                                        year = ov.track.year ?: "",
+                                        tracks = emptyList(),
+                                        thumbnailUrl = ov.track.thumbnailUrl,
+                                        isPlaylist = false,
+                                    ),
+                                    coroutineScope,
+                                )
+                            }
+                        } else {
+                            null
+                        },
+                        onSuggestLess = {
+                            state.suggestLessTrack(ov.track)
+                            activeToast = "We'll suggest less like \"${ov.track.title}\""
+                        },
+                        onShareAsImage = if (!isCollection) {
+                            { state.overlay = OverlayState.ShareSong(ov.track) }
+                        } else {
+                            null
+                        },
+                    )
+                }
+
+                OverlayState.Profile -> {
+                    com.leanwell.echo.ui.components.ProfileSheet(
+                        displayName = state.profileDisplayName,
+                        avatarColorIndex = state.profileAvatarColorIndex,
+                        avatarUri = state.profileAvatarUri,
+                        avatarEmoji = state.profileEmoji,
+                        onSaveAvatarUri = { newUri ->
+                            state.profileAvatarUri = newUri
+                            com.leanwell.echo.data.EchoUiPrefs.saveProfileAvatarUri(context, newUri)
+                            activeToast = if (newUri != null) "Profile photo updated" else "Profile photo removed"
+                        },
+                        onSaveAvatarEmoji = { newEmoji ->
+                            state.profileEmoji = newEmoji
+                            com.leanwell.echo.data.EchoUiPrefs.saveProfileEmoji(context, newEmoji)
+                        },
+                        onSaveProfile = { newName, newColor ->
+                            state.profileDisplayName = newName
+                            state.profileAvatarColorIndex = newColor
+                            com.leanwell.echo.data.EchoUiPrefs.saveProfileName(context, newName)
+                            com.leanwell.echo.data.EchoUiPrefs.saveProfileAvatarColorIndex(context, newColor)
+                            activeToast = "Profile updated"
+                        },
+                        onOpenStats = { state.overlay = OverlayState.ListeningStats },
+                        onEchoWrappedClick = { activeToast = "Echo Wrapped — Coming Soon!" },
+                        onDismiss = { state.overlay = OverlayState.None },
+                    )
+                }
+
+                OverlayState.ListeningStats -> {
+                    var selectedPeriod by remember { mutableStateOf(uniffi.echo_core.StatsPeriod.WEEKLY) }
+                    val stats = remember(repository, selectedPeriod) {
+                        repository?.getListeningStatsForPeriod(selectedPeriod)
+                            ?: uniffi.echo_core.ListeningStats(0uL, 0uL, emptyList(), emptyList(), emptyList())
+                    }
+                    com.leanwell.echo.ui.components.ListeningStatsSheet(
+                        stats = stats,
+                        selectedPeriod = selectedPeriod,
+                        onSelectPeriod = { selectedPeriod = it },
+                        onDismiss = { state.overlay = OverlayState.Profile },
+                    )
+                }
+
+                is OverlayState.ShareSong -> {
+                    val frozenArtworkPath = remember(ov.track.id) {
+                        if (state.currentTrack?.id == ov.track.id) artworkState.localFilePath else null
+                    }
+                    val frozenAccentInt = remember(ov.track.id) {
+                        android.graphics.Color.HSVToColor(
+                            floatArrayOf(
+                                (artworkPalette.primaryH * 360f).coerceIn(0f, 360f),
+                                artworkPalette.primaryS.coerceIn(0.3f, 0.85f),
+                                0.72f,
+                            ),
                         )
                     }
+                    com.leanwell.echo.ui.screens.player.ShareSongSheet(
+                        track = ov.track,
+                        artworkLocalPath = frozenArtworkPath,
+                        accentColorInt = frozenAccentInt,
+                        onDismiss = { state.overlay = OverlayState.None },
+                        onToast = { msg -> activeToast = msg },
+                    )
+                }
+
+                is OverlayState.ShareLyrics -> {
+                    val frozenArtworkPath = remember(ov.track.id) {
+                        if (state.currentTrack?.id == ov.track.id) artworkState.localFilePath else null
+                    }
+                    val frozenAccentInt = remember(ov.track.id) {
+                        android.graphics.Color.HSVToColor(
+                            floatArrayOf(
+                                (artworkPalette.primaryH * 360f).coerceIn(0f, 360f),
+                                artworkPalette.primaryS.coerceIn(0.3f, 0.85f),
+                                0.72f,
+                            ),
+                        )
+                    }
+                    com.leanwell.echo.ui.screens.player.ShareLyricsSheet(
+                        track = ov.track,
+                        lines = ov.lines,
+                        initialLineIndex = ov.initialLineIndex,
+                        artworkLocalPath = frozenArtworkPath,
+                        accentColorInt = frozenAccentInt,
+                        onDismiss = { state.overlay = OverlayState.None },
+                        onToast = { msg -> activeToast = msg },
+                    )
                 }
 
                 is OverlayState.ContextMenu -> {
@@ -1907,6 +2407,10 @@ fun EchoApp(
                             state.overlay = OverlayState.AddToPlaylist(ov.track)
                         },
                         onCreateStation = {
+                            if (repository != null) {
+                                repository.setRadioEnabled(true)
+                            }
+                            state.autoPlayEnabled = true
                             state.playTrack(ov.track, expand = true, source = "Radio")
                         },
                         onGoToArtist = ov.track.artistId?.takeIf { it.isNotBlank() }?.let { artId ->
@@ -1938,7 +2442,17 @@ fun EchoApp(
                                 state.openAlbumDetail(FakeData.humanAlbum)
                             }
                         },
-                        onSuggestLess = { state.suggestLessTrack(ov.track) },
+                        onSuggestLess = {
+                            state.suggestLessTrack(ov.track)
+                            activeToast = "We'll suggest less like \"${ov.track.title}\""
+                        },
+                        onRemoveFromPlaylist = ov.playlistId?.let { plId ->
+                            {
+                                state.removeTrackFromPlaylist(plId, ov.track.id)
+                                activeToast = "Removed from playlist"
+                            }
+                        },
+                        onShareAsImage = { state.overlay = OverlayState.ShareSong(ov.track) },
                     )
                 }
 
@@ -1984,12 +2498,12 @@ fun EchoApp(
                     )
                 }
 
-                OverlayState.CreatePlaylist -> {
+                is OverlayState.CreatePlaylist -> {
                     CreateEditPlaylistModal(
                         liquidState = mainState,
                         shadersEnabled = shadersEnabled,
                         onConfirm = { name ->
-                            state.createPlaylist(name)
+                            state.createPlaylist(name, ov.initialTrack)
                             state.overlay = OverlayState.None
                         },
                         onDismiss = { state.overlay = OverlayState.None },
@@ -2006,9 +2520,11 @@ fun EchoApp(
                             state.renamePlaylist(ov.playlistId, newName)
                             state.overlay = OverlayState.None
                         },
-                        onDelete = {
-                            state.deletePlaylist(ov.playlistId)
-                            state.overlay = OverlayState.None
+                        onDelete = if (state.openAlbum?.id == ov.playlistId) null else {
+                            {
+                                state.deletePlaylist(ov.playlistId)
+                                state.overlay = OverlayState.None
+                            }
                         },
                         onDismiss = { state.overlay = OverlayState.None },
                     )
@@ -2025,7 +2541,7 @@ fun EchoApp(
                             state.overlay = OverlayState.None
                         },
                         onCreateNewPlaylist = {
-                            state.overlay = OverlayState.CreatePlaylist
+                            state.overlay = OverlayState.CreatePlaylist(initialTrack = ov.track)
                         },
                         onDismiss = { state.overlay = OverlayState.None },
                     )
@@ -2063,10 +2579,14 @@ private fun snapshotToAppSettings(snap: UiStateSnapshot): AppSettings = AppSetti
     gameMode = snap.gameMode,
     includeYoutubeVideos = snap.includeYoutubeVideos,
     radioEnabled = snap.radioEnabled,
+    audioFocusMode = snap.audioFocusMode,
+    offlineMode = snap.offlineMode,
+    streamQuality = snap.streamQuality,
+    downloadQuality = snap.downloadQuality,
 )
 
 private enum class SearchFilter(val label: String) {
-    All("All"),
+    All("Top Result"),
     Songs("Songs"),
     Videos("Videos"),
     Albums("Albums"),
@@ -2110,29 +2630,25 @@ private fun SearchFilterRow(
         modifier = Modifier
             .fillMaxWidth()
             .horizontalScroll(rememberScrollState()),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
         SearchFilter.entries.forEach { filter ->
             val isSelected = filter == selected
-            val chipTint by animateColorAsState(
-                targetValue = if (isSelected) EchoColors.EchoPurple.copy(alpha = 0.85f) else Color(0x22141022),
-                animationSpec = tween(durationMillis = 180),
-                label = "searchFilterTint",
-            )
             Box(
                 modifier = Modifier
-                    .staticGlass(
-                        shape = RoundedCornerShape(16.dp),
-                        tint = chipTint,
-                        borderColor = if (isSelected) EchoColors.EchoPurple else EchoColors.GlassBorder,
-                    )
+                    .clip(RoundedCornerShape(50))
+                    .background(if (isSelected) Color(0xFFFB2C48) else Color.Transparent)
                     .echoPressScale(0.93f) { onSelect(filter) }
-                    .padding(horizontal = 14.dp, vertical = 7.dp),
+                    .padding(horizontal = if (isSelected) 16.dp else 10.dp, vertical = 7.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
                     text = filter.label,
-                    style = EchoTextStyles.MiniPlayerArtist,
+                    style = EchoTextStyles.MiniPlayerArtist.copy(
+                        fontSize = 14.sp,
+                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                    ),
                     color = EchoColors.White,
                 )
             }
@@ -2179,12 +2695,21 @@ private fun SearchResultRow(
         )
         Spacer(modifier = Modifier.width(10.dp))
         Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = track.title,
-                style = EchoTextStyles.CardTitle,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    text = track.title,
+                    style = EchoTextStyles.CardTitle,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (track.isExplicit) {
+                    com.leanwell.echo.ui.components.ExplicitBadgeIcon(sizeDp = 13)
+                }
+            }
             if (track.artist.isNotBlank()) {
                 Text(
                     text = track.artist,
@@ -2225,10 +2750,13 @@ private fun SearchResultRow(
 }
 
 private fun activeSearchResults(q: String, snap: UiStateSnapshot): SearchResults {
-    val liveHas = snap.liveSearchResults.songs.isNotEmpty() ||
-        snap.liveSearchResults.videos.isNotEmpty() ||
-        snap.liveSearchResults.albums.isNotEmpty() ||
-        snap.liveSearchResults.artists.isNotEmpty()
+    val liveMatches = snap.liveSearchQuery.equals(q, ignoreCase = true)
+    val liveHas = liveMatches && (
+        snap.liveSearchResults.songs.isNotEmpty() ||
+            snap.liveSearchResults.videos.isNotEmpty() ||
+            snap.liveSearchResults.albums.isNotEmpty() ||
+            snap.liveSearchResults.artists.isNotEmpty()
+        )
     return if (snap.searchQuery.equals(q, ignoreCase = true) &&
         (snap.searchResults.songs.isNotEmpty() || snap.searchResults.albums.isNotEmpty() || snap.searchResults.artists.isNotEmpty())
     ) {
@@ -2236,7 +2764,7 @@ private fun activeSearchResults(q: String, snap: UiStateSnapshot): SearchResults
     } else if (liveHas) {
         snap.liveSearchResults
     } else {
-        snap.searchResults
+        SearchResults(emptyList(), emptyList(), emptyList(), emptyList())
     }
 }
 
@@ -2246,6 +2774,7 @@ private fun resolveLiveSearchTracks(
     backendSnapshot: UiStateSnapshot?,
     fallbackTracks: List<Track>,
     emptyQueryLimit: Int? = null,
+    allowExplicitContent: Boolean = true,
 ): List<Track> {
     val q = query.trim()
     if (backendSnapshot == null) {
@@ -2253,17 +2782,48 @@ private fun resolveLiveSearchTracks(
     }
     if (q.isEmpty()) {
         val savedSet = backendSnapshot.savedTrackIds.toHashSet()
-        val recent = backendSnapshot.searchSongHistory.map { it.toUiTrack(savedSet) }
+        val recent = backendSnapshot.searchSongHistory
+            .map { it.toUiTrack(savedSet) }
+            .filter { allowExplicitContent || !it.isExplicit }
         return if (emptyQueryLimit != null) recent.take(emptyQueryLimit) else recent
     }
     val res = activeSearchResults(q, backendSnapshot)
     val savedSet = backendSnapshot.savedTrackIds.toHashSet()
     val savedAlbSet = backendSnapshot.savedAlbumIds.toHashSet()
-    val songs = res.songs.map { it.toUiTrack(savedSet) }
-    val videos = res.videos.map { it.toUiTrack(savedSet) }
+    val songs = res.songs
+        .map { it.toUiTrack(savedSet) }
+        .filter { allowExplicitContent || !it.isExplicit }
+    val videos = res.videos
+        .map { it.toUiTrack(savedSet) }
+        .filter { allowExplicitContent || !it.isExplicit }
     val albums = res.albums.map { it.toUiCardTrack(savedAlbSet) }
     return when (filter) {
-        SearchFilter.All -> (songs + videos).distinctBy { it.id }
+        SearchFilter.All -> {
+            val qLower = q.lowercase()
+            val qWords = qLower.split(Regex("\\s+")).filter { it.length >= 2 }
+            fun matchesQuery(t: Track): Int {
+                val titleLower = t.title.lowercase()
+                val haystack = "$titleLower ${t.artist.lowercase()}"
+                return when {
+                    titleLower.contains(qLower) -> 3
+                    qWords.isNotEmpty() && qWords.all { haystack.contains(it) } -> 2
+                    else -> 0
+                }
+            }
+            val dedupedVideos = videos.filterNot { v -> songs.any { s -> s.id == v.id } }
+            val songHasMatch = songs.any { matchesQuery(it) > 0 }
+            if (songHasMatch) {
+                // Prioritize official YouTube Music catalog songs over videos whenever songs match.
+                val matchingSongs = songs.filter { matchesQuery(it) > 0 }
+                val otherSongs = songs.filter { matchesQuery(it) == 0 }
+                (matchingSongs + otherSongs + dedupedVideos).distinctBy { it.id }
+            } else {
+                // Fallback when no official YTM song matches (e.g., indie/explicit track only in Videos).
+                val matchingVideos = dedupedVideos.filter { matchesQuery(it) > 0 }
+                val otherVideos = dedupedVideos.filter { matchesQuery(it) == 0 }
+                (matchingVideos + songs + otherVideos).distinctBy { it.id }
+            }
+        }
         SearchFilter.Songs -> songs
         SearchFilter.Videos -> videos
         SearchFilter.Albums -> albums.filter { !it.isPlaylist }
@@ -2272,20 +2832,40 @@ private fun resolveLiveSearchTracks(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun SearchTabScreen(
     onSelectTrack: (Track) -> Unit,
     onMoreClick: (Track, Offset) -> Unit,
     repository: EchoCoreRepository? = null,
     backendSnapshot: UiStateSnapshot? = null,
+    offlineMode: Boolean = false,
+    allowExplicitContent: Boolean = true,
     onSelectAlbum: (Track) -> Unit = {},
     onSelectArtist: (ArtistSummary) -> Unit = {},
+    profileDisplayName: String = "Echo Listener",
+    profileAvatarColorIndex: Int = 0,
+    profileAvatarUri: String? = null,
+    profileEmoji: String? = null,
+    onProfileClick: (() -> Unit)? = null,
+    onToast: (String) -> Unit = {},
 ) {
     var query by remember { mutableStateOf("") }
     var selectedFilter by remember { mutableStateOf(SearchFilter.All) }
+    var isSearchSessionActive by remember { mutableStateOf(false) }
+    var showSuggestions by remember { mutableStateOf(false) }
     val allTracks = remember {
         (FakeData.topPicks + FakeData.recentlyPlayedRow1 + FakeData.humanAlbum.tracks)
             .distinctBy { it.id }
+    }
+    val featuredCards = remember(backendSnapshot) {
+        val savedSet = backendSnapshot?.savedTrackIds?.toHashSet().orEmpty()
+        val fromRecent = backendSnapshot?.homeRecentlyPlayed?.map { it.toUiTrack(savedSet) }.orEmpty()
+        val fromPicks = backendSnapshot?.homePicks?.map { it.toUiTrack(savedSet) }.orEmpty()
+        (fromRecent + fromPicks)
+            .filter { !it.thumbnailUrl.isNullOrBlank() || it.coverRes != null }
+            .distinctBy { it.id }
+            .take(4)
     }
     if (repository != null) {
         LaunchedEffect(query) {
@@ -2298,8 +2878,14 @@ private fun SearchTabScreen(
             }
         }
     }
-    val filtered = remember(query, selectedFilter, backendSnapshot) {
-        resolveLiveSearchTracks(query, selectedFilter, backendSnapshot, allTracks)
+    val filtered = remember(query, selectedFilter, backendSnapshot, allowExplicitContent) {
+        resolveLiveSearchTracks(
+            query = query,
+            filter = selectedFilter,
+            backendSnapshot = backendSnapshot,
+            fallbackTracks = allTracks,
+            allowExplicitContent = allowExplicitContent,
+        )
     }
     val artists = remember(query, backendSnapshot) {
         val q = query.trim()
@@ -2315,238 +2901,573 @@ private fun SearchTabScreen(
         focusManager.clearFocus(force = true)
         keyboardController?.hide()
     }
-    val historyQueries = backendSnapshot?.searchHistory.orEmpty()
+    val isActiveSearch = isSearchSessionActive || query.isNotBlank()
 
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .background(Color.Black)
             .verticalScroll(rememberScrollState())
             .statusBarsPadding()
-            .padding(start = 21.dp, end = 21.dp, top = 68.dp),
+            .padding(start = 20.dp, end = 20.dp, top = 16.dp),
     ) {
-        Text(
-            text = "Search",
-            style = EchoTextStyles.SectionTitle,
-        )
-        Spacer(modifier = Modifier.height(12.dp))
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(44.dp)
-                .staticGlass(
-                    shape = RoundedCornerShape(22.dp),
-                    tint = Color(0x26141022),
-                    borderColor = EchoColors.GlassBorder,
-                )
-                .padding(horizontal = 14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(
-                painter = painterResource(R.drawable.ic_search),
-                contentDescription = null,
-                tint = EchoColors.White,
-                modifier = Modifier.size(18.dp),
-            )
-            Spacer(modifier = Modifier.width(10.dp))
-            Box(modifier = Modifier.weight(1f)) {
-                if (query.isEmpty()) {
-                    Text(
-                        text = "Search songs, albums, artists...",
-                        style = EchoTextStyles.PlayerArtist,
-                        color = EchoColors.TextMuted,
-                    )
-                }
-                BasicTextField(
-                    value = query,
-                    onValueChange = { query = it },
-                    singleLine = true,
-                    textStyle = EchoTextStyles.PlayerArtist,
-                    cursorBrush = SolidColor(EchoColors.White),
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                    keyboardActions = KeyboardActions(
-                        onSearch = {
-                            if (query.isNotBlank()) repository?.submitSearch(query.trim())
-                            dismissKeyboard()
-                        },
-                    ),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-            if (query.isNotEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .size(26.dp)
-                        .clip(CircleShape)
-                        .clickable { query = "" },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        painter = painterResource(R.drawable.ic_close),
-                        contentDescription = "Clear search",
-                        tint = EchoColors.TextSecondary,
-                        modifier = Modifier.size(14.dp),
-                    )
-                }
-            }
-        }
-        Spacer(modifier = Modifier.height(12.dp))
-        SearchFilterRow(
-            selected = selectedFilter,
-            onSelect = { selectedFilter = it },
-        )
-
-        if (query.isBlank() && historyQueries.isNotEmpty()) {
-            Spacer(modifier = Modifier.height(12.dp))
+        if (!isActiveSearch) {
+            // Idle header matching Figma `05_new-search-page`
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = "Recent Searches",
-                    style = EchoTextStyles.MiniPlayerArtist,
-                    color = EchoColors.TextSecondary,
+                    text = "Search",
+                    style = EchoTextStyles.SectionTitle.copy(fontSize = 32.sp, fontWeight = FontWeight.Bold),
+                    color = EchoColors.White,
                 )
-                Text(
-                    text = "Clear",
-                    style = EchoTextStyles.MiniPlayerArtist,
-                    color = EchoColors.TextMuted,
-                    modifier = Modifier
-                        .clickable { repository?.clearSearchHistory() }
-                        .padding(horizontal = 6.dp, vertical = 2.dp),
-                )
+                if (onProfileClick != null) {
+                    com.leanwell.echo.ui.components.ProfileAvatarCircle(
+                        displayName = profileDisplayName,
+                        colorIndex = profileAvatarColorIndex,
+                        avatarUri = profileAvatarUri,
+                        avatarEmoji = profileEmoji,
+                        sizeDp = 36,
+                        onClick = onProfileClick,
+                    )
+                }
             }
-            Spacer(modifier = Modifier.height(6.dp))
+            Spacer(modifier = Modifier.height(14.dp))
+        }
+
+        // Search pill (+ circular X close button when active, matching `06_new-search-result`)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
             Row(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    .weight(1f)
+                    .height(44.dp)
+                    .clip(RoundedCornerShape(22.dp))
+                    .background(Color(0xFF1C1C1E))
+                    .border(0.6.dp, Color.White.copy(alpha = 0.10f), RoundedCornerShape(22.dp))
+                    .padding(horizontal = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                historyQueries.forEach { hist ->
-                    Row(
-                        modifier = Modifier
-                            .staticGlass(
-                                shape = RoundedCornerShape(14.dp),
-                                tint = Color(0x22141022),
-                                borderColor = EchoColors.GlassBorder,
-                            )
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_figma_search),
+                    contentDescription = null,
+                    tint = Color(0xFFB9B9B9),
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                Box(modifier = Modifier.weight(1f)) {
+                    if (query.isEmpty()) {
                         Text(
-                            text = hist,
-                            style = EchoTextStyles.MiniPlayerArtist,
-                            color = EchoColors.White,
-                            modifier = Modifier.clickable {
-                                query = hist
-                                repository?.submitSearch(hist)
+                            text = "Artists, Albums, Songs, and More",
+                            style = EchoTextStyles.PlayerArtist.copy(fontSize = 14.sp),
+                            color = Color(0xFFB9B9B9),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    BasicTextField(
+                        value = query,
+                        onValueChange = {
+                            query = it
+                            if (it.isNotBlank()) {
+                                isSearchSessionActive = true
+                                showSuggestions = true
+                            } else {
+                                showSuggestions = false
+                            }
+                        },
+                        singleLine = true,
+                        textStyle = EchoTextStyles.PlayerArtist.copy(fontSize = 15.sp),
+                        cursorBrush = SolidColor(EchoColors.EchoAccent),
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                        keyboardActions = KeyboardActions(
+                            onSearch = {
+                                showSuggestions = false
+                                if (query.isNotBlank()) {
+                                    isSearchSessionActive = true
+                                    repository?.submitSearch(query.trim())
+                                }
                                 dismissKeyboard()
                             },
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = "×",
-                            style = EchoTextStyles.MiniPlayerArtist,
-                            color = EchoColors.TextMuted,
-                            modifier = Modifier.clickable { repository?.removeSearchHistoryItem(hist) },
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                if (query.isNotEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .size(22.dp)
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.22f))
+                            .clickable {
+                                // Inner X clears input ONLY without closing the search results view.
+                                query = ""
+                                showSuggestions = false
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_figma_close),
+                            contentDescription = "Clear",
+                            tint = EchoColors.Black,
+                            modifier = Modifier.size(12.dp),
                         )
                     }
                 }
+            }
+            if (isActiveSearch) {
+                com.leanwell.echo.ui.components.ProfileCloseButton(
+                    onClick = {
+                        query = ""
+                        isSearchSessionActive = false
+                        showSuggestions = false
+                        selectedFilter = SearchFilter.All
+                        dismissKeyboard()
+                    },
+                )
             }
         }
 
-        Spacer(modifier = Modifier.height(12.dp))
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .animateContentSize(EchoMotion.SpatialIntSizeSpring),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            if (selectedFilter == SearchFilter.Artists || (selectedFilter == SearchFilter.All && artists.isNotEmpty())) {
-                artists.take(if (selectedFilter == SearchFilter.All) 3 else 15).forEach { artist ->
+        if (offlineMode) {
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_figma_download_circle),
+                    contentDescription = null,
+                    tint = Color(0xFFFB2C48),
+                    modifier = Modifier.size(14.dp),
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "Offline Mode",
+                    fontFamily = com.leanwell.echo.ui.theme.InterFontFamily,
+                    fontWeight = FontWeight.Medium,
+                    fontSize = 12.sp,
+                    color = EchoColors.TextSecondary,
+                )
+            }
+        }
+
+        if (!isActiveSearch) {
+            // 2x2 large album/recent cards matching `05_new-search-page` (hidden when none available)
+            if (featuredCards.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(18.dp))
+                featuredCards.chunked(2).forEach { pair ->
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .staticGlass(
-                                shape = RoundedCornerShape(14.dp),
-                                tint = Color(0x1C141022),
-                                borderColor = EchoColors.GlassBorder.copy(alpha = 0.55f),
-                            )
-                            .echoPressScale(0.97f) {
-                                dismissKeyboard()
-                                onSelectArtist(artist)
-                            }
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        EchoArtwork(
-                            url = artist.thumbnailUrl,
-                            contentDescription = artist.name,
-                            fallbackRes = null,
+                        pair.forEach { item ->
+                            var cardAnchor by remember { mutableStateOf(Offset.Zero) }
+                            EchoArtwork(
+                                url = item.thumbnailUrl,
+                                contentDescription = item.title,
+                                fallbackRes = item.coverRes,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .aspectRatio(1f)
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(Color(0xFF1C1C1E))
+                                    .onGloballyPositioned { cardAnchor = it.positionInRoot() }
+                                    .combinedClickable(
+                                        onClick = {
+                                            dismissKeyboard()
+                                            if (item.isPlaylist) onSelectAlbum(item) else onSelectTrack(item)
+                                        },
+                                        onLongClick = {
+                                            dismissKeyboard()
+                                            onMoreClick(item, cardAnchor)
+                                        },
+                                    ),
+                            )
+                        }
+                        if (pair.size == 1) Spacer(modifier = Modifier.weight(1f))
+                    }
+                    Spacer(modifier = Modifier.height(12.dp))
+                }
+            } else {
+                Spacer(modifier = Modifier.height(10.dp))
+            }
+
+            // 2-column Browse Genre cards using exact Figma card renders from 36:2011
+            Spacer(modifier = Modifier.height(8.dp))
+            val figmaGenres = listOf(
+                Triple("Echo Radio", R.drawable.genre_echo_radio as Int?, Color(0xFFFC0241)),
+                Triple("Pop", R.drawable.genre_pop as Int?, Color(0xFFF45D8A)),
+                Triple("Original Pilipino Music", R.drawable.genre_opm as Int?, Color(0xFF038F39)),
+                Triple("K-Pop", R.drawable.genre_kpop as Int?, Color(0xFFF45D8A)),
+                Triple("Chill", null as Int?, Color(0xFFD99B00)),
+                Triple("Rock", R.drawable.genre_rock as Int?, Color(0xFF628DEC)),
+            )
+            figmaGenres.chunked(2).forEach { pair ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    pair.forEach { (label, resId, bg) ->
+                        Box(
                             modifier = Modifier
-                                .size(42.dp)
-                                .clip(CircleShape),
-                        )
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Column(modifier = Modifier.weight(1f)) {
+                                .weight(1f)
+                                .aspectRatio(189f / 106f)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(
+                                    if (resId == null) {
+                                        androidx.compose.ui.graphics.Brush.linearGradient(
+                                            listOf(Color(0xFFD99B00), Color(0xFF8C5300)),
+                                        )
+                                    } else {
+                                        androidx.compose.ui.graphics.Brush.linearGradient(listOf(bg, bg))
+                                    },
+                                )
+                                .clickable {
+                                    dismissKeyboard()
+                                    if (offlineMode) {
+                                        onToast("Offline Mode is on — genre radio requires internet")
+                                    } else if (repository != null) {
+                                        repository.playGenreRadio(label)
+                                        onToast("Starting $label radio…")
+                                    } else {
+                                        query = label
+                                        isSearchSessionActive = true
+                                    }
+                                },
+                        ) {
+                            if (resId != null) {
+                                Image(
+                                    painter = painterResource(resId),
+                                    contentDescription = label,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            } else {
+                                Text(
+                                    text = label,
+                                    fontFamily = com.leanwell.echo.ui.theme.InterFontFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 18.sp,
+                                    color = EchoColors.White,
+                                    modifier = Modifier
+                                        .align(Alignment.BottomStart)
+                                        .padding(14.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(12.dp))
+            }
+        } else {
+            // Fast auto-suggest rows below search bar while typing (hidden once search is submitted)
+            val suggestions = remember(showSuggestions, query, backendSnapshot?.liveSearchQuery, backendSnapshot?.liveSearchSuggestions) {
+                val snap = backendSnapshot
+                if (showSuggestions && snap != null && snap.liveSearchQuery.equals(query.trim(), ignoreCase = true)) {
+                    snap.liveSearchSuggestions.filter { !it.equals(query.trim(), ignoreCase = true) }.take(5)
+                } else {
+                    emptyList()
+                }
+            }
+            if (suggestions.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color(0xFF141416)),
+                ) {
+                    suggestions.forEachIndexed { sIdx, sug ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    showSuggestions = false
+                                    query = sug
+                                    isSearchSessionActive = true
+                                    repository?.submitSearch(sug)
+                                    dismissKeyboard()
+                                }
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_figma_search),
+                                contentDescription = null,
+                                tint = Color(0xFF9A9AA0),
+                                modifier = Modifier.size(15.dp),
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
                             Text(
-                                text = artist.name,
-                                style = EchoTextStyles.CardTitle,
+                                text = sug,
+                                style = EchoTextStyles.CardTitle.copy(fontSize = 14.sp, fontWeight = FontWeight.Normal),
+                                color = EchoColors.White,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            Text(
-                                text = "Artist",
-                                style = EchoTextStyles.MiniPlayerArtist,
-                                color = EchoColors.TextSecondary,
+                        }
+                        if (sIdx < suggestions.lastIndex) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 39.dp)
+                                    .height(0.5.dp)
+                                    .background(Color.White.copy(alpha = 0.08f)),
                             )
                         }
                     }
                 }
             }
 
-            filtered.forEach { track ->
-                SearchResultRow(
-                    track = track,
-                    onSelectTrack = { item ->
-                        dismissKeyboard()
-                        if (selectedFilter == SearchFilter.Albums || selectedFilter == SearchFilter.Playlists) {
-                            onSelectAlbum(item)
-                        } else {
-                            if (query.isNotBlank()) repository?.submitSearch(query.trim())
-                            onSelectTrack(item)
+            // Active search results matching `06_new-search-result`
+            Spacer(modifier = Modifier.height(14.dp))
+            SearchFilterRow(
+                selected = selectedFilter,
+                onSelect = { selectedFilter = it },
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(0.6.dp)
+                    .background(Color.White.copy(alpha = 0.12f)),
+            )
+
+            // Flat list rows (NO glass card boxes), Songs first!
+            // In SearchFilter.All, render top songs first, then highlighted Artist "Top Result" card,
+            // then remaining songs & remaining artists.
+            val renderTrackRow: @Composable (Track) -> Unit = { track ->
+                var anchor by remember { mutableStateOf(Offset.Zero) }
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                dismissKeyboard()
+                                if (selectedFilter == SearchFilter.Albums || selectedFilter == SearchFilter.Playlists) {
+                                    onSelectAlbum(track)
+                                } else {
+                                    if (query.isNotBlank()) repository?.submitSearch(query.trim())
+                                    onSelectTrack(track)
+                                }
+                            }
+                            .padding(vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        EchoArtwork(
+                            url = track.thumbnailUrl,
+                            contentDescription = track.title,
+                            fallbackRes = track.coverRes,
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(RoundedCornerShape(8.dp)),
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                Text(
+                                    text = track.title,
+                                    style = EchoTextStyles.CardTitle.copy(fontSize = 15.sp, fontWeight = FontWeight.Medium),
+                                    color = EchoColors.White,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                                if (track.isExplicit) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_figma_explicit),
+                                        contentDescription = "Explicit",
+                                        tint = Color(0xFF9A9AA0),
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                }
+                            }
+                            val kind = when {
+                                selectedFilter == SearchFilter.Albums -> "Album"
+                                selectedFilter == SearchFilter.Playlists || track.isPlaylist -> "Playlist"
+                                selectedFilter == SearchFilter.Videos || track.isVideo -> "Video"
+                                else -> "Song"
+                            }
+                            Text(
+                                text = if (track.artist.isNotBlank()) "$kind · ${track.artist}" else kind,
+                                style = EchoTextStyles.MiniPlayerArtist.copy(fontSize = 13.sp),
+                                color = Color(0xFF9A9AA0),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
-                    },
-                    onMoreClick = { item, anchor ->
-                        dismissKeyboard()
-                        onMoreClick(item, anchor)
-                    },
-                    horizontalPaddingDp = 10,
-                )
+                        Box(
+                            modifier = Modifier
+                                .size(32.dp)
+                                .onGloballyPositioned { anchor = it.positionInRoot() }
+                                .clickable {
+                                    dismissKeyboard()
+                                    onMoreClick(track, anchor)
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_more_horiz),
+                                contentDescription = "More options",
+                                tint = EchoColors.White,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 60.dp)
+                            .height(0.6.dp)
+                            .background(Color.White.copy(alpha = 0.10f)),
+                    )
+                }
+            }
+
+            if (selectedFilter == SearchFilter.All) {
+                val topSongs = filtered.take(4)
+                val remainingSongs = filtered.drop(4)
+                topSongs.forEach { renderTrackRow(it) }
+
+                artists.take(4).forEach { artist ->
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    dismissKeyboard()
+                                    onSelectArtist(artist)
+                                }
+                                .padding(vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            EchoArtwork(
+                                url = artist.thumbnailUrl,
+                                contentDescription = artist.name,
+                                fallbackRes = null,
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .clip(CircleShape),
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = artist.name,
+                                    style = EchoTextStyles.CardTitle.copy(fontSize = 15.sp, fontWeight = FontWeight.Medium),
+                                    color = EchoColors.White,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = "Artist",
+                                    style = EchoTextStyles.MiniPlayerArtist.copy(fontSize = 13.sp),
+                                    color = Color(0xFF9A9AA0),
+                                )
+                            }
+                            Icon(
+                                painter = painterResource(R.drawable.ic_chevron_right),
+                                contentDescription = null,
+                                tint = EchoColors.White.copy(alpha = 0.55f),
+                                modifier = Modifier.size(14.dp),
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 60.dp)
+                                .height(0.6.dp)
+                                .background(Color.White.copy(alpha = 0.10f)),
+                        )
+                    }
+                }
+
+                remainingSongs.forEach { renderTrackRow(it) }
+            } else if (selectedFilter != SearchFilter.Artists) {
+                filtered.forEach { renderTrackRow(it) }
+            }
+
+            if (selectedFilter == SearchFilter.Artists) {
+                artists.take(15).forEach { artist ->
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    dismissKeyboard()
+                                    onSelectArtist(artist)
+                                }
+                                .padding(vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            EchoArtwork(
+                                url = artist.thumbnailUrl,
+                                contentDescription = artist.name,
+                                fallbackRes = null,
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .clip(CircleShape),
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = artist.name,
+                                    style = EchoTextStyles.CardTitle.copy(fontSize = 15.sp, fontWeight = FontWeight.Medium),
+                                    color = EchoColors.White,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = "Artist",
+                                    style = EchoTextStyles.MiniPlayerArtist.copy(fontSize = 13.sp),
+                                    color = Color(0xFF9A9AA0),
+                                )
+                            }
+                            Icon(
+                                painter = painterResource(R.drawable.ic_chevron_right),
+                                contentDescription = null,
+                                tint = EchoColors.White.copy(alpha = 0.55f),
+                                modifier = Modifier.size(14.dp),
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 60.dp)
+                                .height(0.6.dp)
+                                .background(Color.White.copy(alpha = 0.10f)),
+                        )
+                    }
+                }
             }
 
             if (filtered.isEmpty() && !(selectedFilter == SearchFilter.Artists && artists.isNotEmpty())) {
                 val isSearching = backendSnapshot != null &&
                     (backendSnapshot.liveSearchStatus is LoadStateStatus.Loading ||
                         backendSnapshot.searchStatus is LoadStateStatus.Loading)
-                val emptyText = when {
-                    isSearching && query.isNotBlank() -> "Searching..."
-                    query.isNotBlank() -> "No results found for \"${query.trim()}\""
-                    backendSnapshot != null -> "Type to search songs, albums, or artists"
-                    else -> ""
-                }
-                if (emptyText.isNotEmpty()) {
-                    Text(
-                        text = emptyText,
-                        style = EchoTextStyles.MiniPlayerArtist,
-                        color = EchoColors.TextMuted,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 12.dp),
-                    )
-                }
+                Text(
+                    text = when {
+                        query.trim().isEmpty() -> "Search songs, albums, or artists"
+                        isSearching -> "Searching..."
+                        else -> "No results found for \"${query.trim()}\""
+                    },
+                    style = EchoTextStyles.MiniPlayerArtist,
+                    color = EchoColors.TextMuted,
+                    modifier = Modifier.padding(vertical = 20.dp),
+                )
             }
         }
-        Spacer(modifier = Modifier.height(124.dp))
+        Spacer(modifier = Modifier.height(130.dp))
     }
 }
 

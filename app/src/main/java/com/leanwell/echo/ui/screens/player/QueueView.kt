@@ -70,6 +70,14 @@ fun QueueView(
     onClearQueue: () -> Unit,
     onToggleAutoPlay: () -> Unit,
     onRefillQueue: () -> Unit,
+    currentTrack: com.leanwell.echo.model.Track? = null,
+    isSaved: Boolean = false,
+    shuffleActive: Boolean = false,
+    repeatActive: Boolean = false,
+    onToggleShuffle: (() -> Unit)? = null,
+    onToggleRepeat: (() -> Unit)? = null,
+    onToggleSave: (() -> Unit)? = null,
+    onMoreClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     Column(
@@ -77,89 +85,137 @@ fun QueueView(
             .fillMaxSize()
             .padding(horizontal = 24.dp),
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "Up Next",
-                    style = EchoTextStyles.SectionTitle.copy(fontSize = 18.sp),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = "Playing from $playbackSource · ${queue.size} ${if (queue.size == 1) "song" else "songs"}",
-                    style = EchoTextStyles.MiniPlayerArtist,
-                    color = EchoColors.TextSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            Spacer(modifier = Modifier.width(10.dp))
+        // Now Playing header matching Figma `14_current_queue_track_list`
+        if (currentTrack != null) {
             Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                val canShuffle = queue.size > 1
-                Box(
+                EchoArtwork(
+                    url = currentTrack.thumbnailUrl,
+                    contentDescription = currentTrack.title,
+                    fallbackRes = currentTrack.coverRes,
                     modifier = Modifier
-                        .size(30.dp)
-                        .alpha(if (canShuffle) 1f else 0.45f)
-                        .staticGlass(
-                            shape = CircleShape,
-                            tint = Color(0x1EFFFFFF),
-                        )
-                        .clickable(enabled = canShuffle, onClick = onShuffleQueue),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        painter = painterResource(R.drawable.ic_shuffle),
-                        contentDescription = "Shuffle queue",
-                        tint = EchoColors.White,
-                        modifier = Modifier.size(15.dp),
-                    )
-                }
-
-                Box(
-                    modifier = Modifier
-                        .staticGlass(
-                            shape = RoundedCornerShape(14.dp),
-                            tint = if (autoPlayEnabled) EchoColors.EchoPurple else Color(0x1EFFFFFF),
-                        )
-                        .clickable(onClick = onToggleAutoPlay)
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = "Auto",
-                        fontFamily = InterFontFamily,
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 11.sp,
-                        color = EchoColors.White,
-                    )
-                }
-
-                if (queue.isNotEmpty()) {
-                    Box(
-                        modifier = Modifier
-                            .staticGlass(
-                                shape = RoundedCornerShape(14.dp),
-                                tint = Color(0x1EFFFFFF),
-                            )
-                            .clickable(onClick = onClearQueue)
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
-                        contentAlignment = Alignment.Center,
+                        .size(48.dp)
+                        .clip(RoundedCornerShape(10.dp)),
+                )
+                Spacer(modifier = Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
                     ) {
                         Text(
-                            text = "Clear",
-                            fontFamily = InterFontFamily,
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 11.sp,
+                            text = currentTrack.title,
+                            style = EchoTextStyles.CardTitle.copy(fontSize = 16.sp, fontWeight = FontWeight.SemiBold),
                             color = EchoColors.White,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        if (currentTrack.isExplicit) {
+                            com.leanwell.echo.ui.components.ExplicitBadgeIcon(sizeDp = 14)
+                        }
+                    }
+                    Text(
+                        text = currentTrack.artist,
+                        style = EchoTextStyles.MiniPlayerArtist.copy(fontSize = 13.sp),
+                        color = EchoColors.White.copy(alpha = 0.72f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (onToggleSave != null) {
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .clickable(onClick = onToggleSave),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            painter = painterResource(
+                                if (isSaved) R.drawable.ic_star_filled else R.drawable.ic_star_outline,
+                            ),
+                            contentDescription = "Save",
+                            tint = if (isSaved) EchoColors.EchoAccent else EchoColors.White,
+                            modifier = Modifier.size(20.dp),
                         )
                     }
                 }
+                if (onMoreClick != null) {
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .clickable(onClick = onMoreClick),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_more_horiz),
+                            contentDescription = "More",
+                            tint = EchoColors.White,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(14.dp))
+        }
+
+        // 3 Pill Toggle Buttons: Shuffle | Repeat | Autoplay ∞
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            QueuePillToggle(
+                iconRes = R.drawable.ic_shuffle,
+                contentDescription = "Shuffle",
+                active = shuffleActive,
+                onClick = { onToggleShuffle?.invoke() ?: onShuffleQueue() },
+                modifier = Modifier.weight(1f),
+            )
+            QueuePillToggle(
+                iconRes = R.drawable.ic_repeat,
+                contentDescription = "Repeat",
+                active = repeatActive,
+                onClick = { onToggleRepeat?.invoke() },
+                modifier = Modifier.weight(1f),
+            )
+            QueuePillToggle(
+                iconRes = R.drawable.ic_figma_infinity,
+                contentDescription = "Autoplay",
+                active = autoPlayEnabled,
+                onClick = onToggleAutoPlay,
+                modifier = Modifier.weight(1f),
+            )
+        }
+
+        Spacer(modifier = Modifier.height(16.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = "Continue Playing",
+                style = EchoTextStyles.SectionTitle.copy(fontSize = 18.sp, fontWeight = FontWeight.Bold),
+                color = EchoColors.White,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (queue.isNotEmpty()) {
+                Text(
+                    text = "Clear",
+                    fontFamily = InterFontFamily,
+                    fontWeight = FontWeight.Medium,
+                    fontSize = 13.sp,
+                    color = EchoColors.White.copy(alpha = 0.72f),
+                    modifier = Modifier
+                        .clickable(onClick = onClearQueue)
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                )
             }
         }
 
@@ -239,12 +295,12 @@ fun QueueView(
                                 scaleY = if (isDragging) 1.03f else 1f
                                 shadowElevation = if (isDragging) 12f else 0f
                             }
-                            .staticGlass(
-                                shape = rowShape,
-                                tint = if (isDragging) Color(0x38FFFFFF) else Color(0x16FFFFFF),
+                            .clip(rowShape)
+                            .then(
+                                if (isDragging) Modifier.background(Color(0x28FFFFFF)) else Modifier,
                             )
                             .clickable { onPlayQueueItem(currentIndex) }
-                            .padding(start = 8.dp, end = 6.dp),
+                            .padding(start = 2.dp, end = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         val artShape = RoundedCornerShape(8.dp)
@@ -276,12 +332,21 @@ fun QueueView(
                         Spacer(modifier = Modifier.width(12.dp))
 
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = entry.track.title,
-                                style = EchoTextStyles.CardTitle,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                Text(
+                                    text = entry.track.title,
+                                    style = EchoTextStyles.CardTitle,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                                if (entry.track.isExplicit) {
+                                    com.leanwell.echo.ui.components.ExplicitBadgeIcon(sizeDp = 13)
+                                }
+                            }
                             Text(
                                 text = "${entry.track.artist.ifBlank { "Echo" }} · ${
                                     TimeFormat.formatCompact(entry.track.durationSecs * 1000L)
@@ -362,5 +427,30 @@ fun QueueView(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun QueuePillToggle(
+    iconRes: Int,
+    contentDescription: String,
+    active: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier
+            .height(38.dp)
+            .clip(RoundedCornerShape(19.dp))
+            .background(if (active) EchoColors.White else Color.White.copy(alpha = 0.16f))
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            painter = painterResource(iconRes),
+            contentDescription = contentDescription,
+            tint = if (active) Color(0xFF121212) else EchoColors.White,
+            modifier = Modifier.size(19.dp),
+        )
     }
 }

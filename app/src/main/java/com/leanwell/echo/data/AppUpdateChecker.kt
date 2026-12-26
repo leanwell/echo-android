@@ -58,7 +58,7 @@ object AppUpdateChecker {
         "https://api.github.com/repos/leanwell/echo-android/releases/latest"
     const val GITHUB_RELEASES_PAGE_URL =
         "https://github.com/leanwell/echo-android/releases"
-    private const val DEFAULT_VERSION = "0.1.2"
+    private const val DEFAULT_VERSION = "0.2.0"
 
     fun installedVersion(context: Context): String {
         val raw = runCatching {

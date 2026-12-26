@@ -33,7 +33,7 @@ fun EchoArtwork(
 ) {
     val isInspection = LocalInspectionMode.current
     val resolvedUrl = remember(url, highRes) {
-        if (url.isNullOrBlank()) null else upgradeArtworkUrl(url, if (highRes) 720 else 360)
+        if (url.isNullOrBlank()) null else upgradeArtworkUrl(url, if (highRes) 1080 else 360)
     }
 
     if (isInspection || resolvedUrl == null) {
@@ -76,6 +76,15 @@ fun EchoArtwork(
 }
 
 private fun upgradeArtworkUrl(url: String, dim: Int): String {
+    if (url.contains("i.ytimg.com") || url.contains("img.youtube.com")) {
+        if (dim >= 720) {
+            return url
+                .replace("/default.jpg", "/sddefault.jpg")
+                .replace("/mqdefault.jpg", "/sddefault.jpg")
+                .replace("/hqdefault.jpg", "/sddefault.jpg")
+        }
+        return url
+    }
     if (!url.contains("googleusercontent.com") && !url.contains("ggpht.com")) {
         return url
     }

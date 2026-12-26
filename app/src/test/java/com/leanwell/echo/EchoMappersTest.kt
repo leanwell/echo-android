@@ -36,6 +36,7 @@ class EchoMappersTest {
             durationSecs = 185u,
             thumbnailUrl = "https://lh3.googleusercontent.com/abc=w120-h120-l90-rj",
             isVideo = false,
+            isExplicit = false,
         )
         val ui = rustTrack.toUiTrack(savedIds = setOf("dQw4w9WgXcQ"))
         assertEquals("Test Song", ui.title)

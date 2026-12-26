@@ -195,18 +195,25 @@ fun EchoSeekBar(
         contentAlignment = Alignment.CenterStart,
     ) {
         val cornerRadius = trackHeight / 2f
+        val trackShape = RoundedCornerShape(cornerRadius)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(trackHeight)
-                .clip(RoundedCornerShape(cornerRadius))
-                .background(EchoColors.SeekbarTrack),
+                .echoLiquid(
+                    state = liquidState,
+                    target = GlassTarget.ButtonBg,
+                    shape = trackShape,
+                    enabled = shadersEnabled,
+                )
+                .background(Color.White.copy(alpha = 0.70f), trackShape)
+                .clip(trackShape),
         ) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth(displayedProgress.coerceAtLeast(0.03f))
                     .fillMaxHeight()
-                    .clip(RoundedCornerShape(cornerRadius))
+                    .clip(trackShape)
                     .background(fillColor),
             )
         }
@@ -437,6 +444,7 @@ fun LyricOptionsBar(
     onToggleFullscreen: () -> Unit,
     onToggleOptions: () -> Unit,
     showFullscreenButton: Boolean = true,
+    onShareLyrics: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     Row(
@@ -462,18 +470,39 @@ fun LyricOptionsBar(
             }
         }
 
-        LyricCirclePill(
-            liquidState = liquidState,
-            active = karaokeActive || optionsOpen,
-            shadersEnabled = shadersEnabled,
-            onClick = onToggleOptions,
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(
-                painter = painterResource(R.drawable.ic_mic),
-                contentDescription = "Lyric options",
-                tint = if (karaokeActive) EchoColors.EchoPurple else EchoColors.White,
-                modifier = Modifier.size(19.dp),
-            )
+            if (onShareLyrics != null) {
+                LyricCirclePill(
+                    liquidState = liquidState,
+                    active = false,
+                    shadersEnabled = shadersEnabled,
+                    onClick = onShareLyrics,
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_ctx_share_lyrics),
+                        contentDescription = "Share lyrics",
+                        tint = EchoColors.White,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+
+            LyricCirclePill(
+                liquidState = liquidState,
+                active = karaokeActive || optionsOpen,
+                shadersEnabled = shadersEnabled,
+                onClick = onToggleOptions,
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_mic),
+                    contentDescription = "Lyric options",
+                    tint = if (karaokeActive) EchoColors.EchoPurple else EchoColors.White,
+                    modifier = Modifier.size(19.dp),
+                )
+            }
         }
     }
 }
@@ -510,296 +539,267 @@ fun LyricOptionsModal(
     karaokeStatus: KaraokeRuntimeStatus = KaraokeRuntimeStatus.Off,
     isAiModelDownloaded: Boolean = false,
     onDownloadAiModel: (() -> Unit)? = null,
+    onDismiss: (() -> Unit)? = null,
 ) {
-    val modalShape = RoundedCornerShape(22.dp)
-    val maxModalHeight = (LocalConfiguration.current.screenHeightDp - 72).coerceAtLeast(180).dp
+    val groupShape = RoundedCornerShape(20.dp)
+    val groupBg = Color(0xFF27262C)
+    val hairline = Color.White.copy(alpha = 0.08f)
+
     Column(
         modifier = modifier
-            .width(264.dp)
-            .heightIn(max = maxModalHeight)
-            .echoLiquid(
-                state = liquidState,
-                target = GlassTarget.OtherModal,
-                shape = modalShape,
-                enabled = shadersEnabled,
-            )
-            .border(1.dp, EchoColors.GlassBorder, modalShape)
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = onUserInteraction,
-            )
-            .verticalScroll(rememberScrollState())
-            .padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+            .fillMaxWidth()
+            .padding(bottom = 16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        // 1. Karaoke Toggle + Vocal Level Slider
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = "Karaoke",
-                    fontFamily = InterFontFamily,
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 13.sp,
-                    color = EchoColors.White,
-                )
-                LyricOptionChip(
-                    label = if (karaokeActive) "On" else "Off",
-                    selected = karaokeActive,
-                    onClick = {
-                        onUserInteraction()
-                        onToggleKaraoke()
-                    },
-                )
-            }
-            LyricVocalLevelSlider(
-                liquidState = liquidState,
-                value = vocalLevel,
-                enabled = shadersEnabled,
-                onValueChange = onVocalLevelChange,
-                onUserInteraction = onUserInteraction,
-            )
-        }
-
-        // 2. Translate / Romanize toggle (ENG)
+        // Header row with title + ProfileCloseButton
         Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Text(
-                text = "Translate / Romanize",
+                text = "Lyrics & Karaoke",
                 fontFamily = InterFontFamily,
-                fontWeight = FontWeight.Medium,
-                fontSize = 12.sp,
-                color = EchoColors.White.copy(alpha = 0.92f),
+                fontWeight = FontWeight.Bold,
+                fontSize = 20.sp,
+                color = EchoColors.White,
             )
-            LyricOptionChip(
-                label = if (translateActive) "ENG" else "Off",
-                selected = translateActive,
-                onClick = {
-                    onUserInteraction()
-                    onToggleTranslate()
-                },
-            )
+            if (onDismiss != null) {
+                ProfileCloseButton(onClick = onDismiss)
+            }
         }
+        Spacer(modifier = Modifier.height(14.dp))
 
-        // 3. 5 Lyric Providers
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text(
-                text = "Lyric Provider",
-                fontFamily = InterFontFamily,
-                fontWeight = FontWeight.Medium,
-                fontSize = 12.sp,
-                color = EchoColors.TextSecondary,
-            )
-            val providers = listOf(
-                LyricsSource.BETTER_LYRICS_UNISON to "UNISON",
-                LyricsSource.BETTER_LYRICS_API to "API",
-                LyricsSource.LRCLIB to "LRCLIB",
-                LyricsSource.NET_EASE to "NETEASE",
-                LyricsSource.YOU_TUBE_MUSIC to "YTM",
-            )
-            Row(
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            // Group 1: Karaoke toggle + Vocal Level slider + Translate toggle
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    .clip(groupShape)
+                    .background(groupBg)
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                providers.forEach { (sourceEnum, shortLabel) ->
-                    val status = lyricsAttempts.firstOrNull { it.source == sourceEnum }?.status
-                    val dotColor = when (status) {
-                        LyricsSourceAttemptStatus.Found -> Color(0xFF4ADE80)
-                        is LyricsSourceAttemptStatus.Error -> Color(0xFFFF6B6B)
-                        LyricsSourceAttemptStatus.NotFound -> EchoColors.White.copy(alpha = 0.35f)
-                        else -> null
-                    }
-                    val isSelected = lyricSourceLabel.equals(shortLabel, ignoreCase = true) ||
-                        lyricSourceLabel.equals(sourceEnum.name, ignoreCase = true)
-                    LyricOptionChip(
-                        label = shortLabel,
-                        selected = isSelected,
-                        statusDotColor = dotColor,
-                        onClick = {
-                            onUserInteraction()
-                            if (onSelectLyricsSourceEnum != null) {
-                                onSelectLyricsSourceEnum(sourceEnum)
-                            } else {
-                                onSelectLyricSource(shortLabel)
-                            }
-                        },
-                    )
-                }
-            }
-        }
-
-        // 4. Sync Offset (-5.0s .. +5.0s)
-        if (onOffsetChange != null) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = "Sync Offset",
-                    fontFamily = InterFontFamily,
-                    fontWeight = FontWeight.Medium,
-                    fontSize = 12.sp,
-                    color = EchoColors.TextSecondary,
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    LyricOptionChip(
-                        label = "-0.1s",
-                        selected = false,
-                        onClick = {
-                            onUserInteraction()
-                            onOffsetChange((lyricsOffsetMs - 100L).coerceIn(-5000L, 5000L))
-                        },
-                    )
-                    LyricOptionChip(
-                        label = String.format(Locale.US, "%+.1fs", lyricsOffsetMs / 1000f),
-                        selected = lyricsOffsetMs != 0L,
-                        onClick = {
-                            onUserInteraction()
-                            onOffsetChange(0L)
-                        },
-                    )
-                    LyricOptionChip(
-                        label = "+0.1s",
-                        selected = false,
-                        onClick = {
-                            onUserInteraction()
-                            onOffsetChange((lyricsOffsetMs + 100L).coerceIn(-5000L, 5000L))
-                        },
-                    )
-                }
-            }
-        }
-
-        // 5. All 4 Karaoke Modes (Phase 3 + Phase 4 AI Stem)
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text(
-                text = "Karaoke Mode",
-                fontFamily = InterFontFamily,
-                fontWeight = FontWeight.Medium,
-                fontSize = 12.sp,
-                color = EchoColors.TextSecondary,
-            )
-            listOf(
-                listOf(
-                    KaraokeMethod.HARD_PHASE_CANCEL to "Mid-Side",
-                    KaraokeMethod.SPECTRAL_CENTER to "Spectral",
-                ),
-                listOf(
-                    KaraokeMethod.YTM_INSTRUMENTAL to "YTM Inst.",
-                    KaraokeMethod.AI_STEM_SEPARATION to "AI Stem",
-                ),
-            ).forEach { pair ->
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    pair.forEach { (method, label) ->
-                        LyricOptionChip(
-                            label = label,
-                            selected = karaokeMethod == method,
-                            onClick = {
-                                onUserInteraction()
-                                if (onSelectKaraokeMethod != null) {
-                                    onSelectKaraokeMethod(method)
-                                } else {
-                                    onSelectKaraokeMode(method == KaraokeMethod.YTM_INSTRUMENTAL)
-                                }
-                            },
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                }
-            }
-
-            val showAiDetail = karaokeMethod == KaraokeMethod.AI_STEM_SEPARATION ||
-                karaokeStatus is KaraokeRuntimeStatus.AiDownloadingModel ||
-                karaokeStatus is KaraokeRuntimeStatus.AiSeparating
-            if (showAiDetail) {
-                val aiLabel = when (karaokeStatus) {
-                    is KaraokeRuntimeStatus.AiDownloadingModel ->
-                        "Downloading MDX-Net ${(karaokeStatus.progress * 100f).roundToInt()}%"
-                    is KaraokeRuntimeStatus.AiSeparating ->
-                        "Separating stems ${(karaokeStatus.progress * 100f).roundToInt()}% (${karaokeStatus.backend})"
-                    is KaraokeRuntimeStatus.AiReady ->
-                        "AI Stem active (${karaokeStatus.backend})"
-                    KaraokeRuntimeStatus.AiModelMissing -> "AI model not downloaded (~70 MB)"
-                    is KaraokeRuntimeStatus.Error -> karaokeStatus.message
-                    else -> if (isAiModelDownloaded) "MDX-Net AI ready" else "MDX-Net ONNX required (~70 MB)"
-                }
-                Text(
-                    text = aiLabel,
-                    fontFamily = InterFontFamily,
-                    fontWeight = FontWeight.Normal,
-                    fontSize = 10.5.sp,
-                    color = EchoColors.TextSecondary,
-                )
-                val activeProg = when (karaokeStatus) {
-                    is KaraokeRuntimeStatus.AiDownloadingModel -> karaokeStatus.progress
-                    is KaraokeRuntimeStatus.AiSeparating -> karaokeStatus.progress
-                    else -> null
-                }
-                if (activeProg != null) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(5.dp)
-                            .clip(RoundedCornerShape(3.dp))
-                            .background(Color(0x28FFFFFF)),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth(activeProg.coerceIn(0.02f, 1f))
-                                .fillMaxHeight()
-                                .clip(RoundedCornerShape(3.dp))
-                                .background(EchoColors.EchoPurple),
-                        )
-                    }
-                }
-                if (!isAiModelDownloaded &&
-                    karaokeStatus !is KaraokeRuntimeStatus.AiDownloadingModel &&
-                    onDownloadAiModel != null
-                ) {
-                    LyricOptionChip(
-                        label = "Download AI Model (~70 MB)",
-                        selected = true,
-                        onClick = {
+                    Text(
+                        text = "Karaoke Mode",
+                        fontFamily = InterFontFamily,
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 14.sp,
+                        color = EchoColors.White,
+                    )
+                    EchoLiquidToggle(
+                        checked = karaokeActive,
+                        onCheckedChange = {
                             onUserInteraction()
-                            onDownloadAiModel()
+                            onToggleKaraoke()
                         },
+                        shadersEnabled = shadersEnabled,
+                    )
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
                         modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = "Vocal Level",
+                            fontFamily = InterFontFamily,
+                            fontWeight = FontWeight.Normal,
+                            fontSize = 12.sp,
+                            color = EchoColors.TextSecondary,
+                        )
+                        Text(
+                            text = "${(vocalLevel * 100f).roundToInt()}%",
+                            fontFamily = InterFontFamily,
+                            fontWeight = FontWeight.Medium,
+                            fontSize = 12.sp,
+                            color = EchoColors.TextSecondary,
+                        )
+                    }
+                    EchoLiquidSlider(
+                        value = vocalLevel,
+                        onValueChange = {
+                            onUserInteraction()
+                            onVocalLevelChange(it)
+                        },
+                        shadersEnabled = shadersEnabled,
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(0.5.dp)
+                        .background(hairline),
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Translate / Romanize",
+                        fontFamily = InterFontFamily,
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 14.sp,
+                        color = EchoColors.White,
+                    )
+                    EchoLiquidToggle(
+                        checked = translateActive,
+                        onCheckedChange = {
+                            onUserInteraction()
+                            onToggleTranslate()
+                        },
+                        shadersEnabled = shadersEnabled,
                     )
                 }
             }
-        }
 
-        // 6. 7 Lyric Visual Themes
-        if (onSelectLyricsTheme != null) {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            // Group 2: Karaoke Engine
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(groupShape)
+                    .background(groupBg)
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 Text(
-                    text = "Lyric Theme",
+                    text = "Karaoke Engine",
                     fontFamily = InterFontFamily,
-                    fontWeight = FontWeight.Medium,
+                    fontWeight = FontWeight.SemiBold,
                     fontSize = 12.sp,
                     color = EchoColors.TextSecondary,
                 )
-                val themeItems = listOf(
-                    LyricsTheme.DEFAULT to "Default",
-                    LyricsTheme.HDR to "HDR",
-                    LyricsTheme.SPOTLIGHT to "Spotlight",
-                    LyricsTheme.MINIMAL to "Minimal",
-                    LyricsTheme.APPLE_MUSIC to "Apple",
-                    LyricsTheme.DYNAMIC_BACKGROUND to "Dynamic",
-                    LyricsTheme.LUCID to "Lucid",
+                listOf(
+                    listOf(
+                        KaraokeMethod.HARD_PHASE_CANCEL to "Mid-Side",
+                        KaraokeMethod.SPECTRAL_CENTER to "Spectral",
+                    ),
+                    listOf(
+                        KaraokeMethod.YTM_INSTRUMENTAL to "YTM Inst.",
+                        KaraokeMethod.AI_STEM_SEPARATION to "AI Stem",
+                    ),
+                ).forEach { pair ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        pair.forEach { (method, label) ->
+                            LyricOptionChip(
+                                label = label,
+                                selected = karaokeMethod == method,
+                                onClick = {
+                                    onUserInteraction()
+                                    if (onSelectKaraokeMethod != null) {
+                                        onSelectKaraokeMethod(method)
+                                    } else {
+                                        onSelectKaraokeMode(method == KaraokeMethod.YTM_INSTRUMENTAL)
+                                    }
+                                },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                }
+
+                val showAiDetail = karaokeMethod == KaraokeMethod.AI_STEM_SEPARATION ||
+                    karaokeStatus is KaraokeRuntimeStatus.AiDownloadingModel ||
+                    karaokeStatus is KaraokeRuntimeStatus.AiSeparating
+                if (showAiDetail) {
+                    val aiLabel = when (karaokeStatus) {
+                        is KaraokeRuntimeStatus.AiDownloadingModel ->
+                            "Downloading MDX-Net ${(karaokeStatus.progress * 100f).roundToInt()}%"
+                        is KaraokeRuntimeStatus.AiSeparating ->
+                            "Separating stems ${(karaokeStatus.progress * 100f).roundToInt()}% (${karaokeStatus.backend})"
+                        is KaraokeRuntimeStatus.AiReady ->
+                            "AI Stem active (${karaokeStatus.backend})"
+                        KaraokeRuntimeStatus.AiModelMissing -> "AI model not downloaded (~70 MB)"
+                        is KaraokeRuntimeStatus.Error -> karaokeStatus.message
+                        else -> if (isAiModelDownloaded) "MDX-Net AI ready" else "MDX-Net ONNX required (~70 MB)"
+                    }
+                    Text(
+                        text = aiLabel,
+                        fontFamily = InterFontFamily,
+                        fontWeight = FontWeight.Normal,
+                        fontSize = 11.sp,
+                        color = EchoColors.TextSecondary,
+                    )
+                    val activeProg = when (karaokeStatus) {
+                        is KaraokeRuntimeStatus.AiDownloadingModel -> karaokeStatus.progress
+                        is KaraokeRuntimeStatus.AiSeparating -> karaokeStatus.progress
+                        else -> null
+                    }
+                    if (activeProg != null) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(5.dp)
+                                .clip(RoundedCornerShape(100.dp))
+                                .background(Color.White.copy(alpha = 0.14f)),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth(activeProg.coerceIn(0.02f, 1f))
+                                    .fillMaxHeight()
+                                    .clip(RoundedCornerShape(100.dp))
+                                    .background(Color(0xFFFB2C48)),
+                            )
+                        }
+                    }
+                    if (!isAiModelDownloaded &&
+                        karaokeStatus !is KaraokeRuntimeStatus.AiDownloadingModel &&
+                        onDownloadAiModel != null
+                    ) {
+                        LyricOptionChip(
+                            label = "Download AI Model (~70 MB)",
+                            selected = true,
+                            onClick = {
+                                onUserInteraction()
+                                onDownloadAiModel()
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+            }
+
+            // Group 3: Lyric Provider & Sync Offset
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(groupShape)
+                    .background(groupBg)
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = "Lyric Provider",
+                    fontFamily = InterFontFamily,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 12.sp,
+                    color = EchoColors.TextSecondary,
+                )
+                val providers = listOf(
+                    LyricsSource.BETTER_LYRICS_UNISON to "UNISON",
+                    LyricsSource.BETTER_LYRICS_API to "API",
+                    LyricsSource.LRCLIB to "LRCLIB",
+                    LyricsSource.NET_EASE to "NETEASE",
+                    LyricsSource.YOU_TUBE_MUSIC to "YTM",
                 )
                 Row(
                     modifier = Modifier
@@ -807,15 +807,120 @@ fun LyricOptionsModal(
                         .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    themeItems.forEach { (themeEnum, label) ->
+                    providers.forEach { (sourceEnum, shortLabel) ->
+                        val status = lyricsAttempts.firstOrNull { it.source == sourceEnum }?.status
+                        val dotColor = when (status) {
+                            LyricsSourceAttemptStatus.Found -> Color(0xFF4ADE80)
+                            is LyricsSourceAttemptStatus.Error -> Color(0xFFFF6B6B)
+                            LyricsSourceAttemptStatus.NotFound -> EchoColors.White.copy(alpha = 0.35f)
+                            else -> null
+                        }
+                        val isSelected = lyricSourceLabel.equals(shortLabel, ignoreCase = true) ||
+                            lyricSourceLabel.equals(sourceEnum.name, ignoreCase = true)
                         LyricOptionChip(
-                            label = label,
-                            selected = lyricsTheme == themeEnum,
+                            label = shortLabel,
+                            selected = isSelected,
+                            statusDotColor = dotColor,
                             onClick = {
                                 onUserInteraction()
-                                onSelectLyricsTheme(themeEnum)
+                                onSelectLyricSource(shortLabel)
+                                onSelectLyricsSourceEnum?.invoke(sourceEnum)
                             },
                         )
+                    }
+                }
+
+                if (onOffsetChange != null) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(0.5.dp)
+                            .background(hairline),
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "Sync Offset",
+                            fontFamily = InterFontFamily,
+                            fontWeight = FontWeight.Medium,
+                            fontSize = 13.sp,
+                            color = EchoColors.White,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            LyricOptionChip(
+                                label = "-0.1s",
+                                selected = false,
+                                onClick = {
+                                    onUserInteraction()
+                                    onOffsetChange((lyricsOffsetMs - 100L).coerceIn(-5000L, 5000L))
+                                },
+                            )
+                            LyricOptionChip(
+                                label = String.format(Locale.US, "%+.1fs", lyricsOffsetMs / 1000f),
+                                selected = lyricsOffsetMs != 0L,
+                                onClick = {
+                                    onUserInteraction()
+                                    onOffsetChange(0L)
+                                },
+                            )
+                            LyricOptionChip(
+                                label = "+0.1s",
+                                selected = false,
+                                onClick = {
+                                    onUserInteraction()
+                                    onOffsetChange((lyricsOffsetMs + 100L).coerceIn(-5000L, 5000L))
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Group 4: 7 Lyric Visual Themes
+            if (onSelectLyricsTheme != null) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(groupShape)
+                        .background(groupBg)
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "Lyric Theme",
+                        fontFamily = InterFontFamily,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 12.sp,
+                        color = EchoColors.TextSecondary,
+                    )
+                    val themeItems = listOf(
+                        LyricsTheme.DEFAULT to "Default",
+                        LyricsTheme.HDR to "HDR",
+                        LyricsTheme.SPOTLIGHT to "Spotlight",
+                        LyricsTheme.MINIMAL to "Minimal",
+                        LyricsTheme.APPLE_MUSIC to "Apple",
+                        LyricsTheme.DYNAMIC_BACKGROUND to "Dynamic",
+                        LyricsTheme.LUCID to "Lucid",
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        themeItems.forEach { (themeEnum, label) ->
+                            LyricOptionChip(
+                                label = label,
+                                selected = lyricsTheme == themeEnum,
+                                onClick = {
+                                    onUserInteraction()
+                                    onSelectLyricsTheme(themeEnum)
+                                },
+                            )
+                        }
                     }
                 }
             }
@@ -832,35 +937,39 @@ private fun LyricOptionChip(
     statusDotColor: Color? = null,
 ) {
     val bgTint by animateColorAsState(
-        targetValue = if (selected) EchoColors.EchoPurple else Color(0x1EFFFFFF),
+        targetValue = if (selected) Color(0xFFFB2C48) else Color.White.copy(alpha = 0.08f),
         animationSpec = tween(durationMillis = 160),
         label = "lyricChipTint",
     )
+    val chipShape = RoundedCornerShape(100.dp)
     Row(
         modifier = modifier
-            .staticGlass(
-                shape = RoundedCornerShape(12.dp),
-                tint = bgTint,
+            .clip(chipShape)
+            .background(bgTint)
+            .border(
+                width = 0.5.dp,
+                color = if (selected) Color(0x66FFFFFF) else Color.White.copy(alpha = 0.12f),
+                shape = chipShape,
             )
-            .echoPressScale(0.92f, onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 6.dp),
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 7.dp),
         horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (statusDotColor != null) {
             Box(
                 modifier = Modifier
-                    .size(5.dp)
+                    .size(6.dp)
                     .clip(CircleShape)
                     .background(statusDotColor),
             )
-            Spacer(modifier = Modifier.width(5.dp))
+            Spacer(modifier = Modifier.width(6.dp))
         }
         Text(
             text = label,
             fontFamily = InterFontFamily,
             fontWeight = FontWeight.SemiBold,
-            fontSize = 11.sp,
+            fontSize = 11.5.sp,
             color = EchoColors.White,
             maxLines = 1,
         )

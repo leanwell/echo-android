@@ -32,6 +32,7 @@ fun RustTrack.toUiTrack(savedIds: Set<String> = emptySet()): Track = Track(
     artistId = artistId,
     albumId = albumId,
     isVideo = isVideo,
+    isExplicit = isExplicit,
 )
 
 fun Track.toRustTrack(): RustTrack = RustTrack(
@@ -45,6 +46,7 @@ fun Track.toRustTrack(): RustTrack = RustTrack(
     durationSecs = durationSecs.coerceAtLeast(0).toUInt(),
     thumbnailUrl = thumbnailUrl,
     isVideo = isVideo,
+    isExplicit = isExplicit,
 )
 
 fun RustAlbumItem.toUiAlbum(savedAlbumIds: Set<String> = emptySet()): Album = Album(

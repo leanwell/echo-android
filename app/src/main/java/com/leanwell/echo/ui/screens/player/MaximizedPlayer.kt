@@ -102,6 +102,7 @@ import com.leanwell.echo.model.PlayerMode
 import com.leanwell.echo.model.QueueEntry
 import com.leanwell.echo.model.Track
 import com.leanwell.echo.ui.components.EchoArtwork
+import com.leanwell.echo.ui.components.EchoDraggableBottomSheet
 import com.leanwell.echo.ui.components.EchoSeekBar
 import com.leanwell.echo.ui.components.LandscapePaneTabBar
 import com.leanwell.echo.ui.components.LockedTimestamp
@@ -163,6 +164,7 @@ fun MaximizedPlayer(
     isSaved: Boolean,
     positionMs: Long = 0L,
     positionMsProvider: (() -> Long)? = null,
+    actualDurationMs: Long = 0L,
     isLandscape: Boolean = false,
     showRemainingTime: Boolean,
     repeatActive: Boolean,
@@ -234,7 +236,9 @@ fun MaximizedPlayer(
     portraitCoverTransition: CoverTransitionStyle = CoverTransitionStyle.CARD_SWAP,
     fullBleedCoverTransition: CoverTransitionStyle = CoverTransitionStyle.CROSSFADE,
     landscapeCoverTransition: CoverTransitionStyle = CoverTransitionStyle.SLIDE,
+    onShareLyrics: ((Int, List<String>) -> Unit)? = null,
 ) {
+    val layoutMetrics = com.leanwell.echo.ui.util.rememberEchoLayoutMetrics()
     val playerState = rememberLiquidState()
     var showVolumeBar by remember { mutableStateOf(false) }
     var showLyricOptionsModal by remember { mutableStateOf(false) }
@@ -304,7 +308,7 @@ fun MaximizedPlayer(
     val ambientActive = (mode != PlayerMode.FullAlbum || isLandscape) &&
         shadersEnabled &&
         (shaderSettings?.enabled ?: true)
-    val durationMs = (track.durationSecs.coerceAtLeast(1) * 1000L)
+    val durationMs = if (actualDurationMs > 1_500L) actualDurationMs else (track.durationSecs.coerceAtLeast(1) * 1000L)
     val coverRes = track.coverRes
     val coverKey = Triple(track.id, track.thumbnailUrl, coverRes)
     val dragOffsetY = remember { Animatable(0f) }
@@ -530,13 +534,21 @@ fun MaximizedPlayer(
                 exit = fadeOut(tween(160)) + scaleOut(targetScale = 0.92f),
                 modifier = Modifier.fillMaxSize(),
             ) {
-                Box(
+                androidx.compose.foundation.layout.BoxWithConstraints(
                     modifier = Modifier
                         .fillMaxSize()
                         .statusBarsPadding()
-                        .padding(top = 110.dp, start = 20.dp, end = 20.dp, bottom = 290.dp),
-                    contentAlignment = Alignment.TopCenter,
+                        .padding(
+                            top = if (layoutMetrics.isTablet) 72.dp else 88.dp,
+                            start = 24.dp,
+                            end = 24.dp,
+                            bottom = if (layoutMetrics.isTablet) 260.dp else 290.dp,
+                        ),
+                    contentAlignment = if (layoutMetrics.isTablet) Alignment.Center else Alignment.TopCenter,
                 ) {
+                    val maxCoverSide = minOf(maxWidth, maxHeight).coerceAtLeast(180.dp).let {
+                        if (layoutMetrics.isTablet) it.coerceAtMost(480.dp) else it
+                    }
                     AnimatedContent(
                         targetState = coverKey,
                         contentKey = { it.first },
@@ -553,9 +565,8 @@ fun MaximizedPlayer(
                             contentDescription = track.title,
                             contentScale = ContentScale.Crop,
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .aspectRatio(1f)
-                                .clip(RoundedCornerShape(12.dp))
+                                .size(maxCoverSide)
+                                .clip(RoundedCornerShape(14.dp))
                                 .clickable(
                                     interactionSource = remember { MutableInteractionSource() },
                                     indication = null,
@@ -585,6 +596,14 @@ fun MaximizedPlayer(
                     onClearQueue = onClearQueue,
                     onToggleAutoPlay = onToggleAutoPlay,
                     onRefillQueue = onRefillQueue,
+                    currentTrack = track,
+                    isSaved = isSaved,
+                    shuffleActive = shuffleActive,
+                    repeatActive = repeatActive,
+                    onToggleShuffle = onToggleShuffle,
+                    onToggleRepeat = onToggleRepeat,
+                    onToggleSave = onToggleSave,
+                    onMoreClick = onMoreClick,
                     modifier = Modifier
                         .fillMaxSize()
                         .statusBarsPadding()
@@ -610,12 +629,13 @@ fun MaximizedPlayer(
                     showTranslation = translateActive,
                     showRomanization = translateActive,
                     isPlaying = isPlaying,
-                    durationMs = track.durationSecs * 1000L,
+                    durationMs = durationMs,
                     lyricsSettings = lyricsSettings,
                     resumeAutoScrollNonce = resumeAutoScrollNonce,
                     onManualScrollStateChange = { showResumeAutoScroll = it },
                     onLineClick = { line -> onSeekToMs(line.startMs) },
                     onSeekToMs = onSeekToMs,
+                    onLineLongPress = onShareLyrics,
                     onEmptySpaceTap = {
                         if (mode == PlayerMode.Lyrics || mode == PlayerMode.FullscreenLyrics) {
                             fullscreenControlsVisible = true
@@ -897,12 +917,13 @@ fun MaximizedPlayer(
                             showTranslation = translateActive,
                             showRomanization = translateActive,
                             isPlaying = isPlaying,
-                            durationMs = track.durationSecs * 1000L,
+                            durationMs = durationMs,
                             lyricsSettings = lyricsSettings,
                             resumeAutoScrollNonce = resumeAutoScrollNonce,
                             onManualScrollStateChange = { showResumeAutoScroll = it },
                             onLineClick = { line -> onSeekToMs(line.startMs) },
                             onSeekToMs = onSeekToMs,
+                            onLineLongPress = onShareLyrics,
                             onEmptySpaceTap = {
                                 fullscreenControlsVisible = true
                                 fullscreenInteractionNonce++
@@ -967,6 +988,19 @@ fun MaximizedPlayer(
                                 shadersEnabled = shadersEnabled,
                                 showFullscreenButton = false,
                                 onToggleFullscreen = {},
+                                onShareLyrics = onShareLyrics?.let { cb ->
+                                    {
+                                        val allLines = lyricsData?.lines?.map { it.text }
+                                            ?.takeIf { it.isNotEmpty() }
+                                            ?: lyricsLines.map { l -> l.syllables.joinToString(" ") { it.primary } }
+                                        if (allLines.isNotEmpty()) {
+                                            val curPos = resolvedPosProvider()
+                                            val activeIdx = lyricsData?.lines?.indexOfLast { it.startMs.toLong() <= curPos }?.coerceAtLeast(0)
+                                                ?: lyricsLines.indexOfFirst { it.isActive }.coerceAtLeast(0)
+                                            cb(activeIdx, allLines)
+                                        }
+                                    }
+                                },
                                 onToggleOptions = {
                                     showLyricOptionsModal = !showLyricOptionsModal
                                     fullscreenInteractionNonce++
@@ -1010,7 +1044,7 @@ fun MaximizedPlayer(
                         .background(EchoColors.SeekbarTrack),
                 )
                 if (mode == PlayerMode.Square) {
-                    Spacer(modifier = Modifier.height(6.dp))
+                    Spacer(modifier = Modifier.height(12.dp))
                     Text(
                         text = "Playing from $playbackSource",
                         fontFamily = InterFontFamily,
@@ -1055,6 +1089,19 @@ fun MaximizedPlayer(
                                     PlayerMode.FullscreenLyrics
                                 },
                             )
+                        },
+                        onShareLyrics = onShareLyrics?.let { cb ->
+                            {
+                                val allLines = lyricsData?.lines?.map { it.text }
+                                    ?.takeIf { it.isNotEmpty() }
+                                    ?: lyricsLines.map { l -> l.syllables.joinToString(" ") { it.primary } }
+                                if (allLines.isNotEmpty()) {
+                                    val curPos = resolvedPosProvider()
+                                    val activeIdx = lyricsData?.lines?.indexOfLast { it.startMs.toLong() <= curPos }?.coerceAtLeast(0)
+                                        ?: lyricsLines.indexOfFirst { it.isActive }.coerceAtLeast(0)
+                                    cb(activeIdx, allLines)
+                                }
+                            }
                         },
                         onToggleOptions = {
                             showLyricOptionsModal = !showLyricOptionsModal
@@ -1339,74 +1386,46 @@ fun MaximizedPlayer(
                 mode == PlayerMode.FullscreenLyrics)
 
         if (showLyricModal) {
-            Box(
+            EchoDraggableBottomSheet(
+                onDismiss = {
+                    showLyricOptionsModal = false
+                    fullscreenInteractionNonce++
+                },
                 modifier = Modifier
                     .fillMaxSize()
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onClick = {
-                            showLyricOptionsModal = false
-                            fullscreenInteractionNonce++
-                        },
-                    ),
-            )
-        }
-
-        AnimatedVisibility(
-            visible = showLyricModal,
-            enter = fadeIn(tween(150)) +
-                scaleIn(
-                    initialScale = 0.72f,
-                    transformOrigin = TransformOrigin(1f, 1f),
-                    animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
-                ) +
-                slideInVertically(
-                    animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
-                ) { it / 5 },
-            exit = fadeOut(tween(120)) +
-                scaleOut(
-                    targetScale = 0.78f,
-                    transformOrigin = TransformOrigin(1f, 1f),
-                    animationSpec = tween(durationMillis = 150, easing = FastOutSlowInEasing),
-                ) +
-                slideOutVertically(
-                    animationSpec = tween(durationMillis = 150, easing = FastOutSlowInEasing),
-                ) { it / 6 },
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .navigationBarsPadding()
-                .padding(
-                    end = 24.dp,
-                    bottom = if (isLandscape) 52.dp else if (mode == PlayerMode.FullscreenLyrics) 68.dp else 332.dp,
-                ),
-        ) {
-            LyricOptionsModal(
-                liquidState = playerState,
-                translateActive = translateActive,
-                lyricSourceLabel = lyricSourceLabel,
-                ytmActive = ytmActive,
-                karaokeActive = karaokeActive,
-                vocalLevel = karaokeVocalLevel,
-                shadersEnabled = shadersEnabled,
-                onToggleKaraoke = onToggleKaraoke,
-                onVocalLevelChange = onKaraokeVocalLevelChange,
-                onToggleTranslate = onToggleTranslate,
-                onSelectLyricSource = onSelectLyricSource,
-                onSelectKaraokeMode = onSelectKaraokeMode,
-                onUserInteraction = { fullscreenInteractionNonce++ },
-                karaokeMethod = karaokeMethod,
-                onSelectKaraokeMethod = onSelectKaraokeMethod,
-                lyricsOffsetMs = lyricsOffsetMs,
-                onOffsetChange = onOffsetChange,
-                lyricsTheme = lyricsTheme,
-                onSelectLyricsTheme = onSelectLyricsTheme,
-                lyricsAttempts = lyricsAttempts,
-                onSelectLyricsSourceEnum = onSelectLyricsSourceEnum,
-                karaokeStatus = karaokeStatus,
-                isAiModelDownloaded = isAiModelDownloaded,
-                onDownloadAiModel = onDownloadAiModel,
-            )
+                    .zIndex(30f),
+            ) {
+                LyricOptionsModal(
+                    liquidState = playerState,
+                    translateActive = translateActive,
+                    lyricSourceLabel = lyricSourceLabel,
+                    ytmActive = ytmActive,
+                    karaokeActive = karaokeActive,
+                    vocalLevel = karaokeVocalLevel,
+                    shadersEnabled = shadersEnabled,
+                    onToggleKaraoke = onToggleKaraoke,
+                    onVocalLevelChange = onKaraokeVocalLevelChange,
+                    onToggleTranslate = onToggleTranslate,
+                    onSelectLyricSource = onSelectLyricSource,
+                    onSelectKaraokeMode = onSelectKaraokeMode,
+                    onUserInteraction = { fullscreenInteractionNonce++ },
+                    karaokeMethod = karaokeMethod,
+                    onSelectKaraokeMethod = onSelectKaraokeMethod,
+                    lyricsOffsetMs = lyricsOffsetMs,
+                    onOffsetChange = onOffsetChange,
+                    lyricsTheme = lyricsTheme,
+                    onSelectLyricsTheme = onSelectLyricsTheme,
+                    lyricsAttempts = lyricsAttempts,
+                    onSelectLyricsSourceEnum = onSelectLyricsSourceEnum,
+                    karaokeStatus = karaokeStatus,
+                    isAiModelDownloaded = isAiModelDownloaded,
+                    onDownloadAiModel = onDownloadAiModel,
+                    onDismiss = {
+                        showLyricOptionsModal = false
+                        fullscreenInteractionNonce++
+                    },
+                )
+            }
         }
 
         AnimatedVisibility(
@@ -1480,6 +1499,46 @@ fun MaximizedPlayer(
                     },
             )
         }
+        }
+
+        // Top-left Back/Minimize button for Landscape & Fullscreen Lyrics, synced with playback controls visibility.
+        AnimatedVisibility(
+            visible = (isLandscape && landscapeControlsVisible) ||
+                (!isLandscape && mode == PlayerMode.FullscreenLyrics && fullscreenControlsVisible),
+            enter = fadeIn(tween(200)),
+            exit = fadeOut(tween(150)),
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .statusBarsPadding()
+                .padding(start = 18.dp, top = 14.dp)
+                .zIndex(5f),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .echoLiquid(
+                        state = playerState,
+                        target = GlassTarget.ButtonBg,
+                        shape = CircleShape,
+                        enabled = shadersEnabled,
+                    )
+                    .border(0.75.dp, EchoColors.GlassBorder, CircleShape)
+                    .echoPressScale(0.92f) {
+                        if (mode == PlayerMode.FullscreenLyrics && !isLandscape) {
+                            onModeChange(PlayerMode.Lyrics)
+                        } else {
+                            onMinimize()
+                        }
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_chevron_left),
+                    contentDescription = "Back",
+                    tint = EchoColors.White,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
         }
 
         // Non-translated top pullbar gesture strip (follows finger smoothly without translation feedback)
@@ -1561,16 +1620,29 @@ private fun PlayerTrackHeaderRow(
             },
         ) { current ->
             Column {
-                Text(
-                    text = current.title,
-                    style = titleStyle,
-                    maxLines = 1,
-                    modifier = Modifier.basicMarquee(
-                        iterations = Int.MAX_VALUE,
-                        initialDelayMillis = 1200,
-                        velocity = 30.dp,
-                    ),
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = current.title,
+                        style = titleStyle,
+                        maxLines = 1,
+                        modifier = Modifier
+                            .weight(1f, fill = false)
+                            .basicMarquee(
+                                iterations = Int.MAX_VALUE,
+                                initialDelayMillis = 1200,
+                                velocity = 30.dp,
+                            ),
+                    )
+                    if (current.isExplicit) {
+                        com.leanwell.echo.ui.components.ExplicitBadgeIcon(
+                            tint = EchoColors.White.copy(alpha = 0.72f),
+                            sizeDp = 16,
+                        )
+                    }
+                }
                 Text(
                     text = current.artist,
                     style = artistStyle,

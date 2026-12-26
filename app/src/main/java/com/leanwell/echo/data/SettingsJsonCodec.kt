@@ -1,6 +1,8 @@
 package com.leanwell.echo.data
 
 import uniffi.echo_core.AppSettings
+import uniffi.echo_core.AudioFocusMode
+import uniffi.echo_core.AudioQuality
 import uniffi.echo_core.EqPreset
 import uniffi.echo_core.EqSettingsBridge
 import uniffi.echo_core.KaraokeDspFallback
@@ -111,6 +113,10 @@ object SettingsJsonCodec {
         gameMode = false,
         includeYoutubeVideos = true,
         radioEnabled = radioEnabled,
+        audioFocusMode = AudioFocusMode.PAUSE,
+        offlineMode = false,
+        streamQuality = AudioQuality.AUTO,
+        downloadQuality = AudioQuality.HIGH,
     )
 
     fun exportAppSettingsJson(settings: AppSettings): String {
@@ -204,6 +210,10 @@ object SettingsJsonCodec {
             "crossfade_intensity" to settings.crossfadeIntensity.toDouble(),
             "game_mode" to settings.gameMode,
             "include_youtube_videos" to settings.includeYoutubeVideos,
+            "audio_focus_mode" to audioFocusModeToSerde(settings.audioFocusMode),
+            "offline_mode" to settings.offlineMode,
+            "stream_quality" to audioQualityToSerde(settings.streamQuality),
+            "download_quality" to audioQualityToSerde(settings.downloadQuality),
         )
 
         return StringBuilder().apply { writeJsonValue(root, 0) }.toString()
@@ -352,6 +362,10 @@ object SettingsJsonCodec {
             gameMode = parsed.bool("game_mode", base.gameMode),
             includeYoutubeVideos = parsed.bool("include_youtube_videos", base.includeYoutubeVideos),
             radioEnabled = base.radioEnabled,
+            audioFocusMode = parseAudioFocusMode(parsed.str("audio_focus_mode", "")) ?: base.audioFocusMode,
+            offlineMode = parsed.bool("offline_mode", base.offlineMode),
+            streamQuality = parseAudioQuality(parsed.str("stream_quality", "")) ?: base.streamQuality,
+            downloadQuality = parseAudioQuality(parsed.str("download_quality", "")) ?: base.downloadQuality,
         )
     }
 
@@ -709,6 +723,34 @@ object SettingsJsonCodec {
         "acoustic" -> EqPreset.ACOUSTIC
         "electronic" -> EqPreset.ELECTRONIC
         "custom" -> EqPreset.CUSTOM
+        else -> null
+    }
+
+    private fun audioFocusModeToSerde(m: AudioFocusMode): String = when (m) {
+        AudioFocusMode.PAUSE -> "Pause"
+        AudioFocusMode.DUCK -> "Duck"
+        AudioFocusMode.IGNORE -> "Ignore"
+    }
+
+    private fun parseAudioFocusMode(raw: String): AudioFocusMode? = when (raw.trim().lowercase()) {
+        "pause" -> AudioFocusMode.PAUSE
+        "duck" -> AudioFocusMode.DUCK
+        "ignore" -> AudioFocusMode.IGNORE
+        else -> null
+    }
+
+    private fun audioQualityToSerde(q: AudioQuality): String = when (q) {
+        AudioQuality.AUTO -> "Auto"
+        AudioQuality.HIGH -> "High"
+        AudioQuality.MEDIUM -> "Medium"
+        AudioQuality.DATA_SAVER -> "DataSaver"
+    }
+
+    private fun parseAudioQuality(raw: String): AudioQuality? = when (raw.trim().lowercase()) {
+        "auto" -> AudioQuality.AUTO
+        "high" -> AudioQuality.HIGH
+        "medium" -> AudioQuality.MEDIUM
+        "datasaver", "data_saver" -> AudioQuality.DATA_SAVER
         else -> null
     }
 }

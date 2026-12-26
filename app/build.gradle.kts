@@ -59,8 +59,8 @@ android {
         applicationId = "com.leanwell.echo"
         minSdk = 33
         targetSdk = 37
-        versionCode = echoVersionCodeOverride ?: 1
-        versionName = echoVersionNameOverride ?: "0.1.2"
+        versionCode = echoVersionCodeOverride ?: 2
+        versionName = echoVersionNameOverride ?: "0.2.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {

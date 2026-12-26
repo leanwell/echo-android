@@ -22,6 +22,7 @@ import uniffi.echo_core.EchoEventListener
 import uniffi.echo_core.EqSettingsBridge
 import uniffi.echo_core.ExpandedTab
 import uniffi.echo_core.KaraokeSettings
+import uniffi.echo_core.ListeningStats
 import uniffi.echo_core.LyricsSource
 import uniffi.echo_core.ProgressThrottleMode
 import uniffi.echo_core.SearchFilterTab
@@ -30,6 +31,7 @@ import uniffi.echo_core.Track
 import uniffi.echo_core.UiStateSnapshot
 import uniffi.echo_core.initEchoLogging
 import java.io.File
+import java.net.URL
 
 data class PlaybackProgress(
     val positionMs: Long = 0L,
@@ -65,6 +67,7 @@ data class ErrorBanner(
 class EchoCoreRepository(
     context: Context,
 ) {
+    private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private var stateFlowOpt: MutableStateFlow<UiStateSnapshot>? = null
@@ -142,20 +145,39 @@ class EchoCoreRepository(
     }
 
     private fun refreshArtworkIfNeeded(track: Track?) {
-        if (track == null || track.thumbnailUrl.isNullOrBlank()) {
+        if (track == null) {
             lastArtworkKey = null
-            _artworkState.value = TrackArtworkState(trackId = track?.id)
+            _artworkState.value = TrackArtworkState()
             return
         }
-        val key = "${track.id}|${track.thumbnailUrl}"
+        val key = "${track.id}|${track.thumbnailUrl.orEmpty()}"
         if (key == lastArtworkKey) return
         lastArtworkKey = key
 
-        val thumbUrl = track.thumbnailUrl!!
         val trackId = track.id
+        val thumbUrl = track.thumbnailUrl
         artworkJob?.cancel()
         artworkJob = scope.launch {
-            val info = core.prepareCroppedArtwork(trackId, thumbUrl) ?: return@launch
+            val localDownloadArt = File(appContext.filesDir, "downloads/$trackId.jpg")
+            if (localDownloadArt.exists() && localDownloadArt.length() > 0L) {
+                val info = runCatching {
+                    core.prepareCroppedArtwork(trackId, localDownloadArt.toURI().toString())
+                }.getOrNull()
+                if (_state.value.currentTrack?.id == trackId) {
+                    _artworkState.value = TrackArtworkState(
+                        trackId = trackId,
+                        localFilePath = info?.localFilePath ?: localDownloadArt.absolutePath,
+                        coverLuminance = info?.coverLuminance ?: 0.25f,
+                        palette = info?.palette ?: _artworkState.value.palette,
+                    )
+                }
+                return@launch
+            }
+            if (_state.value.offlineMode || thumbUrl.isNullOrBlank()) {
+                return@launch
+            }
+            val info = runCatching { core.prepareCroppedArtwork(trackId, thumbUrl) }.getOrNull()
+                ?: return@launch
             if (_state.value.currentTrack?.id == trackId) {
                 _artworkState.value = TrackArtworkState(
                     trackId = trackId,
@@ -163,6 +185,20 @@ class EchoCoreRepository(
                     coverLuminance = info.coverLuminance,
                     palette = info.palette,
                 )
+            }
+        }
+    }
+
+    private fun cacheTrackArtworkForOffline(track: Track) {
+        val url = track.thumbnailUrl?.takeIf { it.isNotBlank() } ?: return
+        scope.launch {
+            runCatching {
+                val dir = File(appContext.filesDir, "downloads").apply { mkdirs() }
+                val dest = File(dir, "${track.id}.jpg")
+                if (dest.exists() && dest.length() > 0L) return@launch
+                URL(url).openStream().use { input ->
+                    dest.outputStream().use { output -> input.copyTo(output) }
+                }
             }
         }
     }
@@ -251,10 +287,15 @@ class EchoCoreRepository(
 
     fun toggleSaveTrack(track: Track) = core.toggleSaveTrack(track)
     fun toggleSaveAlbum(album: AlbumItem) = core.toggleSaveAlbum(album)
-    fun downloadTrack(track: Track) = core.downloadTrack(track)
+    fun downloadTrack(track: Track) {
+        cacheTrackArtworkForOffline(track)
+        core.downloadTrack(track)
+    }
     fun cancelDownload(trackId: String) = core.cancelDownload(trackId)
     fun removeDownloadedTrack(trackId: String) = core.removeDownloadedTrack(trackId)
     fun createCustomPlaylist(name: String) = core.createCustomPlaylist(name)
+    fun createCustomPlaylistWithTrack(name: String, initialTrack: Track?) =
+        core.createCustomPlaylistWithTrack(name, initialTrack)
     fun renameCustomPlaylist(playlistId: String, newName: String) =
         core.renameCustomPlaylist(playlistId, newName)
     fun deleteCustomPlaylist(playlistId: String) = core.deleteCustomPlaylist(playlistId)
@@ -291,6 +332,15 @@ class EchoCoreRepository(
     fun clearTempFiles(): Long = core.clearTempFiles().toLong()
     fun measureTempStorage(): TempStorageStats = core.measureTempStorage()
     fun getCachedAudioPath(trackId: String): String? = core.getCachedAudioPath(trackId)
+    fun getListeningStats(): ListeningStats = core.getListeningStats()
+
+    fun getListeningStatsForPeriod(period: uniffi.echo_core.StatsPeriod): ListeningStats =
+        core.getListeningStatsForPeriod(period)
+
+    fun playGenreRadio(genre: String) {
+        core.playGenreRadio(genre)
+    }
+    fun enhanceCurrentLyricsInPlace() = core.enhanceCurrentLyricsInPlace()
     fun playLocalStemFile(trackId: String, wavPath: String) = core.playLocalStemFile(trackId, wavPath)
     fun restoreOriginalStream(trackId: String) = core.restoreOriginalStream(trackId)
 }

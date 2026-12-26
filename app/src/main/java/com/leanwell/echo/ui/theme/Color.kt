@@ -12,10 +12,12 @@ object EchoColors {
     val DarkPlayText = Color(0xFF121212)
     val CardPlaceholder = Color(0xFFD9D9D9)
 
-    // Accent & Purple tokens from Figma
-    val EchoPurple = Color(0xFF8A33D8)
-    val TracklistGradientStart = Color(0x007B00FF)
-    val TracklistGradientEnd = Color(0xFF4A0099)
+    // 12-26-26-ui Reddish-Pink Accent tokens from Figma (node 39:4113)
+    val EchoAccent = Color(0xFFFB2C48)
+    val EchoAccentRed = Color(0xFFF7313E)
+    val EchoPurple = EchoAccent
+    val TracklistGradientStart = Color(0x00FB2C48)
+    val TracklistGradientEnd = Color(0xFF6B0F22)
 
     // Glass & frosted surfaces from Figma digests
     val GlassNavbarStart = Color(0x7AFFFFFF)

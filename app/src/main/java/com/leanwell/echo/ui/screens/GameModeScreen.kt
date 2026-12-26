@@ -70,7 +70,7 @@ private object GamePalette {
     val BorderSubtle = Color(0xFF242424)
     val TextPrimary = Color(0xFFFFFFFF)
     val TextSecondary = Color(0xFF9A9A9A)
-    val AccentPurple = Color(0xFF7B5CFA)
+    val AccentPurple = Color(0xFFFB2C48)
 }
 
 private enum class GameTab(val label: String) {

@@ -131,6 +131,17 @@ impl std::fmt::Debug for PreparedChunkedDecoder {
     }
 }
 
+pub struct PreparedFileDecoder(Result<Decoder<BufReader<File>>, AudioError>);
+
+impl std::fmt::Debug for PreparedFileDecoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            Ok(_) => f.write_str("PreparedFileDecoder(Ok)"),
+            Err(e) => f.debug_tuple("PreparedFileDecoder(Err)").field(e).finish(),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum AudioCommand {
     PlayUrl {
@@ -181,6 +192,16 @@ pub enum AudioCommand {
         start_pos: Duration,
         start_paused: bool,
         bypass_dsp: bool,
+    },
+    PlayFilePrepared {
+        generation: u64,
+        track_id: String,
+        prepared: PreparedFileDecoder,
+        duration_secs: u32,
+        crossfade_in: bool,
+        start_pos: Option<Duration>,
+        start_paused: bool,
+        bypass_dsp: Option<bool>,
     },
     SetCrossfade {
         enabled: bool,
@@ -1354,6 +1375,9 @@ fn run_audio_worker(
     let mut stream_gen: u64 = 0;
     let mut pending_stream_cancel: Option<Arc<AtomicBool>> = None;
     let mut active_stream_cancel: Option<Arc<AtomicBool>> = None;
+    let mut pending_file_track: Option<(u64, String)> = None;
+    let mut pending_file_paused = false;
+    let mut pending_file_seek: Option<Duration> = None;
 
     loop {
         let timeout = if fading_out.is_some() || fade_in.is_some() {
@@ -1465,6 +1489,11 @@ fn run_audio_worker(
                         let _ = event_tx.send(AudioEvent::Paused {
                             track_id: state.track_id.clone(),
                         });
+                    } else if let Some((_, ref tid)) = pending_file_track {
+                        pending_file_paused = true;
+                        let _ = event_tx.send(AudioEvent::Paused {
+                            track_id: tid.clone(),
+                        });
                     } else if let Some(flag) = pending_stream_cancel.take() {
                         stream_gen = stream_gen.wrapping_add(1);
                         flag.store(true, Ordering::Release);
@@ -1486,6 +1515,8 @@ fn run_audio_worker(
                         let _ = event_tx.send(AudioEvent::Playing {
                             track_id: state.track_id.clone(),
                         });
+                    } else if pending_file_track.is_some() {
+                        pending_file_paused = false;
                     }
                 }
                 AudioCommand::TogglePlayPause => {
@@ -1545,10 +1576,15 @@ fn run_audio_worker(
                                 duration_ms: state.duration_ms,
                             });
                         }
+                    } else if pending_file_track.is_some() {
+                        pending_file_seek = Some(pos);
                     }
                 }
                 AudioCommand::Stop => {
                     stream_gen = stream_gen.wrapping_add(1);
+                    pending_file_track = None;
+                    pending_file_paused = false;
+                    pending_file_seek = None;
                     if let Some(flag) = pending_stream_cancel.take() {
                         flag.store(true, Ordering::Release);
                     }
@@ -1579,6 +1615,9 @@ fn run_audio_worker(
                     crossfade_in,
                 } => {
                     stream_gen = stream_gen.wrapping_add(1);
+                    pending_file_track = None;
+                    pending_file_paused = false;
+                    pending_file_seek = None;
                     let generation = stream_gen;
                     if let Some(flag) = pending_stream_cancel.take() {
                         flag.store(true, Ordering::Release);
@@ -1647,6 +1686,9 @@ fn run_audio_worker(
                     bypass_dsp,
                 } => {
                     stream_gen = stream_gen.wrapping_add(1);
+                    pending_file_track = None;
+                    pending_file_paused = false;
+                    pending_file_seek = None;
                     let generation = stream_gen;
                     if let Some(flag) = pending_stream_cancel.take() {
                         flag.store(true, Ordering::Release);
@@ -1754,6 +1796,7 @@ fn run_audio_worker(
                         "PlayFile starting for {track_id} ({total_len} bytes, hint={format_hint:?})"
                     );
                     stream_gen = stream_gen.wrapping_add(1);
+                    let generation = stream_gen;
                     if let Some(flag) = pending_stream_cancel.take() {
                         flag.store(true, Ordering::Release);
                     }
@@ -1761,18 +1804,77 @@ fn run_audio_worker(
                         && crossfade_in
                         && player.is_some()
                         && active.as_ref().is_some_and(|a| !a.is_paused);
-                    if !will_crossfade && let Some(flag) = active_stream_cancel.take() {
-                        flag.store(true, Ordering::Release);
+                    if !will_crossfade {
+                        if let Some(flag) = active_stream_cancel.take() {
+                            flag.store(true, Ordering::Release);
+                        }
+                        if let Some(p) = player.take() {
+                            p.stop();
+                        }
+                        if let Some(fo) = fading_out.take() {
+                            fo.player.stop();
+                        }
+                        fade_in = None;
+                        active = None;
+                        if let Some(sink) = &device_sink {
+                            sink.flush();
+                            sink.set_active(false);
+                        }
+                        level_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+                        let _ = event_tx.send(AudioEvent::Buffering {
+                            track_id: track_id.clone(),
+                        });
                     }
-                    let open_res = open_file_decoder(path, total_len, format_hint);
+                    let tx_for_open = cmd_tx.clone();
+                    let tid_for_open = track_id.clone();
+                    pending_file_track = Some((generation, track_id));
+                    pending_file_paused = false;
+                    pending_file_seek = None;
+                    runtime.spawn_blocking(move || {
+                        let open_res = open_file_decoder(path, total_len, format_hint);
+                        let _ = tx_for_open.send(AudioCommand::PlayFilePrepared {
+                            generation,
+                            track_id: tid_for_open,
+                            prepared: PreparedFileDecoder(open_res),
+                            duration_secs,
+                            crossfade_in,
+                            start_pos: None,
+                            start_paused: false,
+                            bypass_dsp: Some(false),
+                        });
+                    });
+                }
+                AudioCommand::PlayFilePrepared {
+                    generation,
+                    track_id,
+                    prepared,
+                    duration_secs,
+                    crossfade_in,
+                    start_pos,
+                    start_paused,
+                    bypass_dsp,
+                } => {
+                    if generation != stream_gen {
+                        continue;
+                    }
+                    let mut eff_start_pos = start_pos;
+                    let mut eff_paused = start_paused;
+                    if pending_file_track.as_ref().is_some_and(|(g, _)| *g == generation) {
+                        if let Some(pos) = pending_file_seek.take() {
+                            eff_start_pos = Some(pos);
+                        }
+                        eff_paused = start_paused || pending_file_paused;
+                        pending_file_track = None;
+                        pending_file_paused = false;
+                    }
                     start_playback_from_result(
-                        open_res,
+                        prepared.0,
                         track_id,
                         duration_secs,
                         crossfade_in,
-                        None,
-                        false,
-                        Some(false),
+                        eff_start_pos,
+                        eff_paused,
+                        bypass_dsp,
                         crossfade_enabled,
                         crossfade_intensity,
                         volume * focus_duck_gain,
@@ -1799,38 +1901,49 @@ fn run_audio_worker(
                     bypass_dsp,
                 } => {
                     tracing::info!(
-                        "PlayFile starting for {track_id} ({total_len} bytes, hint={format_hint:?})"
+                        "PlayFileAt starting for {track_id} ({total_len} bytes, hint={format_hint:?})"
                     );
                     stream_gen = stream_gen.wrapping_add(1);
+                    pending_file_track = None;
+                    pending_file_paused = false;
+                    pending_file_seek = None;
+                    let generation = stream_gen;
                     if let Some(flag) = pending_stream_cancel.take() {
                         flag.store(true, Ordering::Release);
                     }
                     if let Some(flag) = active_stream_cancel.take() {
                         flag.store(true, Ordering::Release);
                     }
-                    let open_res = open_file_decoder(path, total_len, format_hint);
-                    start_playback_from_result(
-                        open_res,
-                        track_id,
-                        duration_secs,
-                        false,
-                        Some(start_pos),
-                        start_paused,
-                        Some(bypass_dsp),
-                        crossfade_enabled,
-                        crossfade_intensity,
-                        volume * focus_duck_gain,
-                        desired_output_device_id,
-                        &mut device_sink,
-                        &mut player,
-                        &mut fading_out,
-                        &mut fade_in,
-                        &mut active,
-                        &level_bits,
-                        &karaoke_params,
-                        &eq_params,
-                        &event_tx,
-                    );
+                    if let Some(p) = player.take() {
+                        p.stop();
+                    }
+                    if let Some(fo) = fading_out.take() {
+                        fo.player.stop();
+                    }
+                    fade_in = None;
+                    active = None;
+                    if let Some(sink) = &device_sink {
+                        sink.flush();
+                        sink.set_active(false);
+                    }
+                    level_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+                    let _ = event_tx.send(AudioEvent::Buffering {
+                        track_id: track_id.clone(),
+                    });
+                    let tx_for_open = cmd_tx.clone();
+                    runtime.spawn_blocking(move || {
+                        let open_res = open_file_decoder(path, total_len, format_hint);
+                        let _ = tx_for_open.send(AudioCommand::PlayFilePrepared {
+                            generation,
+                            track_id,
+                            prepared: PreparedFileDecoder(open_res),
+                            duration_secs,
+                            crossfade_in: false,
+                            start_pos: Some(start_pos),
+                            start_paused,
+                            bypass_dsp: Some(bypass_dsp),
+                        });
+                    });
                 }
             }
         }
@@ -2430,17 +2543,28 @@ fn open_file_decoder(
     format_hint: Option<&'static str>,
 ) -> Result<Decoder<BufReader<File>>, AudioError> {
     let actual_len = fs::metadata(&path)
-        .map(|m| m.len())
-        .ok()
-        .filter(|&l| l > 0)
-        .unwrap_or(total_len);
+        .map_err(|e| AudioError::Stream(format!("offline file missing: {e}")))?
+        .len();
+    if actual_len == 0 {
+        return Err(AudioError::Decode(
+            "downloaded audio file is empty or corrupt; please re-download".to_string(),
+        ));
+    }
+    let _ = total_len;
 
     let mut hints: Vec<Option<&'static str>> = vec![format_hint];
     if format_hint == Some("m4a") {
         hints.push(Some("mp4"));
+    } else if format_hint == Some("webm") {
+        hints.push(Some("mkv"));
     }
     if format_hint.is_some() {
         hints.push(None);
+    } else {
+        hints.push(Some("m4a"));
+        hints.push(Some("webm"));
+        hints.push(Some("ogg"));
+        hints.push(Some("mp3"));
     }
 
     let mut last_err = AudioError::Decode("no decode attempts made".to_string());

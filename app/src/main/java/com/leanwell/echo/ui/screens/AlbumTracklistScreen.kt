@@ -27,7 +27,10 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -91,6 +94,9 @@ fun AlbumTracklistScreen(
     modifier: Modifier = Modifier,
     isLoading: Boolean = false,
     onEditPlaylistClick: (() -> Unit)? = null,
+    onRenamePlaylistClick: (() -> Unit)? = onEditPlaylistClick,
+    onDeletePlaylistClick: (() -> Unit)? = null,
+    onBottomSheetVisibilityChange: (Boolean) -> Unit = {},
     onAddAllToQueue: () -> Unit = {},
     onPlayAllNext: () -> Unit = {},
     onShufflePlay: () -> Unit = {},
@@ -98,6 +104,7 @@ fun AlbumTracklistScreen(
     downloadedTrackIds: Set<String> = emptySet(),
     onCancelDownload: (String) -> Unit = {},
     onDownloadAllClick: (() -> Unit)? = null,
+    onRemoveAllDownloadsClick: (() -> Unit)? = null,
     onMoveDownloadTrack: ((Int, Int) -> Unit)? = null,
     hasCustomDownloadsOrder: Boolean = false,
     onResetDownloadsOrder: (() -> Unit)? = null,
@@ -105,9 +112,20 @@ fun AlbumTracklistScreen(
 ) {
     val detailState = rememberLiquidState()
     val haptics = LocalHapticFeedback.current
+    val scrollState = rememberScrollState()
     var showPlayQueueModal by remember { mutableStateOf(false) }
     var showDownloadsOptionsModal by remember { mutableStateOf(false) }
+    var showPlaylistOptionsModal by remember { mutableStateOf(false) }
+    var showDeletePlaylistConfirm by remember { mutableStateOf(false) }
     var offlineOnlyFilter by remember(album.id) { mutableStateOf(false) }
+
+    val anySheetOpen = showPlayQueueModal || showDownloadsOptionsModal || showPlaylistOptionsModal || showDeletePlaylistConfirm
+    LaunchedEffect(anySheetOpen) {
+        onBottomSheetVisibilityChange(anySheetOpen)
+    }
+    DisposableEffect(Unit) {
+        onDispose { onBottomSheetVisibilityChange(false) }
+    }
     val displayedTracks = remember(album.tracks, offlineOnlyFilter, downloadedTrackIds) {
         if (offlineOnlyFilter) {
             album.tracks.filter { it.id in downloadedTrackIds }
@@ -131,11 +149,14 @@ fun AlbumTracklistScreen(
                 .background(dominantColor)
                 .liquefiable(detailState),
         ) {
-            // Full-bleed top album artwork (542dp area) with resolution-independent fade to dominantColor
+            // Full-bleed top album artwork slides UP smoothly on scroll so plain dominantColor fills the screen
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(542.dp),
+                    .height(542.dp)
+                    .graphicsLayer {
+                        translationY = -scrollState.value.toFloat()
+                    },
             ) {
                 EchoArtwork(
                     url = album.thumbnailUrl,
@@ -161,7 +182,7 @@ fun AlbumTracklistScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .verticalScroll(rememberScrollState()),
+                .verticalScroll(scrollState),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             Spacer(modifier = Modifier.height(426.dp))
@@ -183,18 +204,6 @@ fun AlbumTracklistScreen(
                 style = EchoTextStyles.TracklistYear,
                 textAlign = TextAlign.Center,
             )
-            if (onEditPlaylistClick != null) {
-                Spacer(modifier = Modifier.height(8.dp))
-                Text(
-                    text = "Rename / Delete Playlist",
-                    style = EchoTextStyles.MiniPlayerArtist,
-                    color = EchoColors.TextSecondary,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable(onClick = onEditPlaylistClick)
-                        .padding(horizontal = 10.dp, vertical = 4.dp),
-                )
-            }
 
             Spacer(modifier = Modifier.height(16.dp))
 
@@ -263,7 +272,7 @@ fun AlbumTracklistScreen(
 
                 Spacer(modifier = Modifier.width(16.dp))
 
-                if (album.id == DOWNLOADS_ALBUM_ID) {
+                if (album.id == DOWNLOADS_ALBUM_ID || album.id.startsWith("local-pl-")) {
                     Box(
                         modifier = Modifier
                             .size(40.dp)
@@ -273,12 +282,18 @@ fun AlbumTracklistScreen(
                                 shape = CircleShape,
                                 enabled = shadersEnabled,
                             )
-                            .echoPressScale(0.90f) { showDownloadsOptionsModal = true },
+                            .echoPressScale(0.90f) {
+                                if (album.id == DOWNLOADS_ALBUM_ID) {
+                                    showDownloadsOptionsModal = true
+                                } else {
+                                    showPlaylistOptionsModal = true
+                                }
+                            },
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
                             painter = painterResource(R.drawable.ic_more_horiz),
-                            contentDescription = "Downloads options",
+                            contentDescription = if (album.id == DOWNLOADS_ALBUM_ID) "Downloads options" else "Playlist options",
                             tint = EchoColors.White,
                             modifier = Modifier.size(20.dp),
                         )
@@ -303,52 +318,6 @@ fun AlbumTracklistScreen(
                             contentDescription = if (isAlbumSaved) "Saved" else "Save album",
                             tint = EchoColors.White,
                             modifier = Modifier.size(20.dp),
-                        )
-                    }
-                }
-            }
-
-            if (album.id.startsWith("local-pl-")) {
-                Spacer(modifier = Modifier.height(10.dp))
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    if (onDownloadAllClick != null) {
-                        Row(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(Color(0x24FFFFFF))
-                                .echoPressScale(0.94f, onClick = onDownloadAllClick)
-                                .padding(horizontal = 12.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        ) {
-                            Icon(
-                                painter = painterResource(R.drawable.ic_ctx_download),
-                                contentDescription = null,
-                                tint = EchoColors.White,
-                                modifier = Modifier.size(14.dp),
-                            )
-                            Text(
-                                text = "Download All",
-                                style = EchoTextStyles.MiniPlayerArtist,
-                                color = EchoColors.White,
-                            )
-                        }
-                    }
-                    Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(if (offlineOnlyFilter) EchoColors.EchoPurple else Color(0x24FFFFFF))
-                            .echoPressScale(0.94f) { offlineOnlyFilter = !offlineOnlyFilter }
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = if (offlineOnlyFilter) "Offline Only ✓" else "Offline Only",
-                            style = EchoTextStyles.MiniPlayerArtist,
-                            color = EchoColors.White,
                         )
                     }
                 }
@@ -380,23 +349,22 @@ fun AlbumTracklistScreen(
                     val isDownloads = album.id == DOWNLOADS_ALBUM_ID
                     var draggedTrackId by remember(album.id) { mutableStateOf<String?>(null) }
                     var dragOffsetY by remember(album.id) { mutableFloatStateOf(0f) }
-                    val rowStepPx = with(LocalDensity.current) { 49.dp.toPx() }
-                    val currentDisplayedCount by rememberUpdatedState(displayedTracks.size)
+                    val rowStepPx = with(LocalDensity.current) { 58.dp.toPx() }
+                    val currentDisplayedTracks by rememberUpdatedState(displayedTracks)
 
                     displayedTracks.forEachIndexed { idx, track ->
+                        key(track.id) {
                         val activeProgress = downloadingProgress[track.id]
                         val isDownloaded = track.id in downloadedTrackIds
-                        val canDragDownload = isDownloads &&
-                            activeProgress == null &&
+                        val canDragDownload = activeProgress == null &&
                             onMoveDownloadTrack != null &&
                             !offlineOnlyFilter
-                        val isDragging = isDownloads && draggedTrackId == track.id
-                        val currentIdx by rememberUpdatedState(idx)
+                        val isDragging = draggedTrackId == track.id
 
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(49.dp)
+                                .height(58.dp)
                                 .zIndex(if (isDragging) 1f else 0f)
                                 .graphicsLayer {
                                     translationY = if (isDragging) dragOffsetY else 0f
@@ -415,24 +383,54 @@ fun AlbumTracklistScreen(
                                 .clickable { onTrackClick(track) },
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text(
-                                text = "${idx + 1}.",
-                                style = EchoTextStyles.TracklistRow.copy(
-                                    color = EchoColors.TextSecondary,
-                                    fontFeatureSettings = "tnum",
-                                ),
-                                textAlign = TextAlign.End,
-                                maxLines = 1,
-                                modifier = Modifier.width(26.dp),
-                            )
-                            Spacer(modifier = Modifier.width(10.dp))
-                            Text(
-                                text = track.title,
-                                style = EchoTextStyles.TracklistRow,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f),
-                            )
+                            if (album.id == DOWNLOADS_ALBUM_ID || album.id.startsWith("local-pl-") || album.artist.equals("Saved Songs", ignoreCase = true) || album.title.equals("Songs", ignoreCase = true)) {
+                                EchoArtwork(
+                                    url = track.thumbnailUrl,
+                                    contentDescription = track.title,
+                                    fallbackRes = track.coverRes,
+                                    modifier = Modifier
+                                        .size(44.dp)
+                                        .clip(RoundedCornerShape(8.dp)),
+                                )
+                            } else {
+                                Text(
+                                    text = "${idx + 1}.",
+                                    style = EchoTextStyles.TracklistRow.copy(
+                                        color = EchoColors.TextSecondary,
+                                        fontFeatureSettings = "tnum",
+                                    ),
+                                    textAlign = TextAlign.End,
+                                    maxLines = 1,
+                                    modifier = Modifier.width(26.dp),
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                ) {
+                                    Text(
+                                        text = track.title,
+                                        style = EchoTextStyles.TracklistRow,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false),
+                                    )
+                                    if (track.isExplicit) {
+                                        com.leanwell.echo.ui.components.ExplicitBadgeIcon(sizeDp = 14)
+                                    }
+                                }
+                                if (track.artist.isNotBlank() && !track.artist.equals(album.artist, ignoreCase = true)) {
+                                    Text(
+                                        text = track.artist,
+                                        style = EchoTextStyles.MiniPlayerArtist.copy(fontSize = 12.sp),
+                                        color = EchoColors.TextSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
                             if (activeProgress != null) {
                                 Box(
                                     modifier = Modifier
@@ -510,8 +508,10 @@ fun AlbumTracklistScreen(
                                                     onVerticalDrag = { change, dragAmount ->
                                                         change.consume()
                                                         dragOffsetY += dragAmount
-                                                        val cur = currentIdx
-                                                        val maxIdx = currentDisplayedCount - 1
+                                                        val list = currentDisplayedTracks
+                                                        val cur = list.indexOfFirst { it.id == track.id }
+                                                        if (cur == -1) return@detectVerticalDragGestures
+                                                        val maxIdx = list.size - 1
                                                         if (dragOffsetY > rowStepPx * 0.5f && cur < maxIdx) {
                                                             onMoveDownloadTrack?.invoke(cur, cur + 1)
                                                             dragOffsetY -= rowStepPx
@@ -541,6 +541,7 @@ fun AlbumTracklistScreen(
                                     }
                                 }
                             }
+                        }
                         }
                     }
                 }
@@ -605,6 +606,311 @@ fun AlbumTracklistScreen(
                 onDismiss = { showDownloadsOptionsModal = false },
             )
         }
+
+        if (showPlaylistOptionsModal) {
+            PlaylistOptionsModal(
+                title = album.title,
+                trackCount = album.tracks.size,
+                downloadedCount = album.tracks.count { it.id in downloadedTrackIds },
+                downloadingCount = album.tracks.count { it.id in downloadingProgress },
+                offlineOnly = offlineOnlyFilter,
+                onDownloadAll = onDownloadAllClick?.let { cb ->
+                    {
+                        cb()
+                        showPlaylistOptionsModal = false
+                    }
+                },
+                onRemoveAllDownloads = onRemoveAllDownloadsClick?.let { cb ->
+                    {
+                        cb()
+                        showPlaylistOptionsModal = false
+                    }
+                },
+                onToggleOfflineOnly = {
+                    offlineOnlyFilter = !offlineOnlyFilter
+                    showPlaylistOptionsModal = false
+                },
+                onShufflePlay = {
+                    onShufflePlay()
+                    showPlaylistOptionsModal = false
+                },
+                onPlayNext = {
+                    onPlayAllNext()
+                    showPlaylistOptionsModal = false
+                },
+                onAddAllToQueue = {
+                    onAddAllToQueue()
+                    showPlaylistOptionsModal = false
+                },
+                onRenamePlaylist = onRenamePlaylistClick?.let { cb ->
+                    {
+                        cb()
+                        showPlaylistOptionsModal = false
+                    }
+                },
+                onDeletePlaylist = onDeletePlaylistClick?.let {
+                    {
+                        showPlaylistOptionsModal = false
+                        showDeletePlaylistConfirm = true
+                    }
+                },
+                onDismiss = { showPlaylistOptionsModal = false },
+            )
+        }
+
+        if (showDeletePlaylistConfirm && onDeletePlaylistClick != null) {
+            DeletePlaylistConfirmModal(
+                playlistName = album.title,
+                onConfirmDelete = {
+                    showDeletePlaylistConfirm = false
+                    onDeletePlaylistClick()
+                },
+                onDismiss = { showDeletePlaylistConfirm = false },
+            )
+        }
+    }
+}
+
+@Composable
+private fun DeletePlaylistConfirmModal(
+    playlistName: String,
+    onConfirmDelete: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val shape = RoundedCornerShape(28.dp)
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.56f))
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onDismiss,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            modifier = Modifier
+                .width(300.dp)
+                .clip(shape)
+                .background(Color(0xFF252529))
+                .border(0.6.dp, Color.White.copy(alpha = 0.16f), shape)
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = {},
+                )
+                .padding(horizontal = 20.dp, vertical = 20.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Text(
+                text = "Delete Playlist?",
+                fontFamily = InterFontFamily,
+                fontWeight = FontWeight.Bold,
+                fontSize = 17.sp,
+                color = EchoColors.White,
+                textAlign = TextAlign.Center,
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = "\"$playlistName\" will be permanently removed from your Library.",
+                fontFamily = InterFontFamily,
+                fontSize = 13.sp,
+                lineHeight = 18.sp,
+                color = EchoColors.TextSecondary,
+                textAlign = TextAlign.Center,
+            )
+            Spacer(modifier = Modifier.height(18.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(44.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(Color(0xFF3A3A3C))
+                        .echoPressScale(0.95f, onClick = onDismiss),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "Cancel",
+                        fontFamily = InterFontFamily,
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 15.sp,
+                        color = EchoColors.White,
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(44.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(Color(0xFFF7313E))
+                        .echoPressScale(0.95f, onClick = onConfirmDelete),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "Delete",
+                        fontFamily = InterFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp,
+                        color = EchoColors.White,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PlaylistOptionsModal(
+    title: String,
+    trackCount: Int,
+    downloadedCount: Int = 0,
+    downloadingCount: Int = 0,
+    offlineOnly: Boolean,
+    onDownloadAll: (() -> Unit)?,
+    onRemoveAllDownloads: (() -> Unit)? = null,
+    onToggleOfflineOnly: () -> Unit,
+    onShufflePlay: () -> Unit,
+    onPlayNext: () -> Unit,
+    onAddAllToQueue: () -> Unit,
+    onRenamePlaylist: (() -> Unit)?,
+    onDeletePlaylist: (() -> Unit)?,
+    onDismiss: () -> Unit,
+) {
+    com.leanwell.echo.ui.components.EchoDraggableBottomSheet(onDismiss = onDismiss) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    fontFamily = InterFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 18.sp,
+                    color = EchoColors.White,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = "Playlist · $trackCount ${if (trackCount == 1) "song" else "songs"}",
+                    style = EchoTextStyles.MiniPlayerArtist,
+                    color = EchoColors.TextSecondary,
+                )
+            }
+            com.leanwell.echo.ui.components.ProfileCloseButton(onClick = onDismiss)
+        }
+        Spacer(modifier = Modifier.height(14.dp))
+        val actions = buildList {
+            if (trackCount > 0) {
+                val allDownloaded = downloadedCount >= trackCount
+                val isDownloadingAny = downloadingCount > 0
+                if (allDownloaded && onRemoveAllDownloads != null) {
+                    add(
+                        DownloadsModalAction(
+                            label = "Remove from Offline",
+                            iconRes = R.drawable.ic_trash,
+                            tint = Color(0xFFF7313E),
+                            onClick = onRemoveAllDownloads,
+                        ),
+                    )
+                } else if (onDownloadAll != null) {
+                    add(
+                        DownloadsModalAction(
+                            label = if (isDownloadingAny) {
+                                "Downloading $downloadedCount/$trackCount…"
+                            } else {
+                                "Download for Offline"
+                            },
+                            iconRes = if (isDownloadingAny) {
+                                R.drawable.ic_figma_download_circle
+                            } else {
+                                R.drawable.ic_ctx_download
+                            },
+                            tint = EchoColors.White,
+                            onClick = onDownloadAll,
+                        ),
+                    )
+                }
+            }
+            add(
+                DownloadsModalAction(
+                    label = if (offlineOnly) "Show All Songs" else "Offline Only",
+                    iconRes = if (offlineOnly) R.drawable.ic_check else R.drawable.ic_figma_download_circle,
+                    tint = if (offlineOnly) Color(0xFFFB2C48) else EchoColors.White,
+                    onClick = onToggleOfflineOnly,
+                ),
+            )
+            if (trackCount > 0) {
+                add(DownloadsModalAction("Shuffle Play", R.drawable.ic_shuffle, onClick = onShufflePlay))
+                add(DownloadsModalAction("Play Next", R.drawable.ic_mini_play, onClick = onPlayNext))
+                add(DownloadsModalAction("Add all to Queue", R.drawable.ic_ctx_play_next, onClick = onAddAllToQueue))
+            }
+            if (onRenamePlaylist != null) {
+                add(
+                    DownloadsModalAction(
+                        label = "Rename Playlist",
+                        iconRes = R.drawable.ic_figma_note,
+                        tint = EchoColors.White,
+                        onClick = onRenamePlaylist,
+                    ),
+                )
+            }
+            if (onDeletePlaylist != null) {
+                add(
+                    DownloadsModalAction(
+                        label = "Delete Playlist",
+                        iconRes = R.drawable.ic_trash,
+                        tint = Color(0xFFF7313E),
+                        onClick = onDeletePlaylist,
+                    ),
+                )
+            }
+        }
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(18.dp))
+                .background(Color(0xFF27262C)),
+        ) {
+            actions.forEachIndexed { idx, action ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(onClick = action.onClick)
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        painter = painterResource(action.iconRes),
+                        contentDescription = action.label,
+                        tint = action.tint,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Spacer(modifier = Modifier.width(14.dp))
+                    Text(
+                        text = action.label,
+                        fontFamily = InterFontFamily,
+                        fontWeight = if (action.tint == Color(0xFFF7313E)) FontWeight.SemiBold else FontWeight.Normal,
+                        fontSize = 15.sp,
+                        color = action.tint,
+                    )
+                }
+                if (idx < actions.lastIndex) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 50.dp)
+                            .height(0.5.dp)
+                            .background(Color.White.copy(alpha = 0.08f)),
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -629,94 +935,92 @@ private fun DownloadsOptionsModal(
     onDeleteAll: (() -> Unit)?,
     onDismiss: () -> Unit,
 ) {
-    val shape = RoundedCornerShape(24.dp)
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = onDismiss,
-            ),
-        contentAlignment = Alignment.Center,
-    ) {
-        Column(
-            modifier = Modifier
-                .width(264.dp)
-                .echoLiquid(
-                    state = liquidState,
-                    target = GlassTarget.OtherModal,
-                    shape = shape,
-                    enabled = shadersEnabled,
-                )
-                .border(1.dp, EchoColors.GlassBorder, shape)
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    onClick = {},
-                )
-                .padding(horizontal = 16.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
+    com.leanwell.echo.ui.components.EchoDraggableBottomSheet(onDismiss = onDismiss) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(
-                text = "Downloads",
-                style = EchoTextStyles.SheetTitle,
-                color = EchoColors.White,
-            )
-            Text(
-                text = "$trackCount offline ${if (trackCount == 1) "song" else "songs"}",
-                style = EchoTextStyles.MiniPlayerArtist,
-                color = EchoColors.TextSecondary,
-            )
-            Spacer(modifier = Modifier.height(6.dp))
-            val actions = buildList {
-                if (trackCount > 0) {
-                    add(DownloadsModalAction("Shuffle Play", R.drawable.ic_shuffle, onClick = onShufflePlay))
-                    add(DownloadsModalAction("Play Next", R.drawable.ic_mini_play, onClick = onPlayNext))
-                    add(DownloadsModalAction("Add all to Queue", R.drawable.ic_ctx_play_next, onClick = onAddAllToQueue))
-                }
-                if (hasCustomOrder && onResetOrder != null) {
-                    add(DownloadsModalAction("Reset Custom Order", R.drawable.ic_repeat, onClick = onResetOrder))
-                }
-                if (hasDownloadedTracks && onDeleteAll != null) {
-                    add(
-                        DownloadsModalAction(
-                            label = "Delete All Downloads",
-                            iconRes = R.drawable.ic_trash,
-                            tint = Color(0xFFFF8A8A),
-                            onClick = onDeleteAll,
-                        ),
-                    )
-                }
-            }
-            if (actions.isEmpty()) {
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "No downloaded songs yet.",
+                    text = "Downloads",
+                    fontFamily = InterFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 18.sp,
+                    color = EchoColors.White,
+                )
+                Text(
+                    text = "$trackCount offline ${if (trackCount == 1) "song" else "songs"}",
                     style = EchoTextStyles.MiniPlayerArtist,
                     color = EchoColors.TextSecondary,
-                    modifier = Modifier.padding(vertical = 8.dp),
                 )
-            } else {
-                actions.forEach { action ->
+            }
+            com.leanwell.echo.ui.components.ProfileCloseButton(onClick = onDismiss)
+        }
+        Spacer(modifier = Modifier.height(14.dp))
+        val actions = buildList {
+            if (trackCount > 0) {
+                add(DownloadsModalAction("Shuffle Play", R.drawable.ic_shuffle, onClick = onShufflePlay))
+                add(DownloadsModalAction("Play Next", R.drawable.ic_mini_play, onClick = onPlayNext))
+                add(DownloadsModalAction("Add all to Queue", R.drawable.ic_ctx_play_next, onClick = onAddAllToQueue))
+            }
+            if (hasCustomOrder && onResetOrder != null) {
+                add(DownloadsModalAction("Reset Custom Order", R.drawable.ic_repeat, onClick = onResetOrder))
+            }
+            if (hasDownloadedTracks && onDeleteAll != null) {
+                add(
+                    DownloadsModalAction(
+                        label = "Delete All Downloads",
+                        iconRes = R.drawable.ic_trash,
+                        tint = Color(0xFFF7313E),
+                        onClick = onDeleteAll,
+                    ),
+                )
+            }
+        }
+        if (actions.isEmpty()) {
+            Text(
+                text = "No downloaded songs yet.",
+                style = EchoTextStyles.MiniPlayerArtist,
+                color = EchoColors.TextSecondary,
+                modifier = Modifier.padding(vertical = 12.dp),
+            )
+        } else {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(Color(0xFF27262C)),
+            ) {
+                actions.forEachIndexed { idx, action ->
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
                             .clickable(onClick = action.onClick)
-                            .padding(horizontal = 8.dp, vertical = 10.dp),
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Icon(
                             painter = painterResource(action.iconRes),
                             contentDescription = action.label,
                             tint = action.tint,
-                            modifier = Modifier.size(18.dp),
+                            modifier = Modifier.size(20.dp),
                         )
-                        Spacer(modifier = Modifier.width(12.dp))
+                        Spacer(modifier = Modifier.width(14.dp))
                         Text(
                             text = action.label,
-                            style = EchoTextStyles.SheetBody.copy(fontSize = 15.sp),
+                            fontFamily = InterFontFamily,
+                            fontWeight = if (action.tint == Color(0xFFF7313E)) FontWeight.SemiBold else FontWeight.Normal,
+                            fontSize = 15.sp,
                             color = action.tint,
+                        )
+                    }
+                    if (idx < actions.lastIndex) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 50.dp)
+                                .height(0.5.dp)
+                                .background(Color.White.copy(alpha = 0.08f)),
                         )
                     }
                 }
@@ -736,72 +1040,70 @@ internal fun PlayLongPressQueueModal(
     onShufflePlay: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val shape = RoundedCornerShape(24.dp)
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = onDismiss,
-            ),
-        contentAlignment = Alignment.Center,
-    ) {
+    com.leanwell.echo.ui.components.EchoDraggableBottomSheet(onDismiss = onDismiss) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    fontFamily = InterFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 18.sp,
+                    color = EchoColors.White,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = "$trackCount ${if (trackCount == 1) "song" else "songs"}",
+                    style = EchoTextStyles.MiniPlayerArtist,
+                    color = EchoColors.TextSecondary,
+                )
+            }
+            com.leanwell.echo.ui.components.ProfileCloseButton(onClick = onDismiss)
+        }
+        Spacer(modifier = Modifier.height(14.dp))
+        val items = listOf(
+            Triple("Add all to Queue", R.drawable.ic_ctx_play_next, onAddAllToQueue),
+            Triple("Play Next", R.drawable.ic_mini_play, onPlayNext),
+            Triple("Shuffle Play", R.drawable.ic_shuffle, onShufflePlay),
+        )
         Column(
             modifier = Modifier
-                .width(256.dp)
-                .echoLiquid(
-                    state = liquidState,
-                    target = GlassTarget.OtherModal,
-                    shape = shape,
-                    enabled = shadersEnabled,
-                )
-                .border(1.dp, EchoColors.GlassBorder, shape)
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    onClick = {},
-                )
-                .padding(horizontal = 16.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(18.dp))
+                .background(Color(0xFF27262C)),
         ) {
-            Text(
-                text = title,
-                style = EchoTextStyles.SheetTitle,
-                color = EchoColors.White,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                text = "$trackCount ${if (trackCount == 1) "song" else "songs"}",
-                style = EchoTextStyles.MiniPlayerArtist,
-                color = EchoColors.TextSecondary,
-            )
-            Spacer(modifier = Modifier.height(6.dp))
-            listOf(
-                Triple("Add all to Queue", R.drawable.ic_ctx_play_next, onAddAllToQueue),
-                Triple("Play Next", R.drawable.ic_mini_play, onPlayNext),
-                Triple("Shuffle Play", R.drawable.ic_shuffle, onShufflePlay),
-            ).forEach { (label, iconRes, action) ->
+            items.forEachIndexed { idx, (label, iconRes, action) ->
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
                         .clickable(onClick = action)
-                        .padding(horizontal = 8.dp, vertical = 10.dp),
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Icon(
                         painter = painterResource(iconRes),
                         contentDescription = label,
                         tint = EchoColors.White,
-                        modifier = Modifier.size(18.dp),
+                        modifier = Modifier.size(20.dp),
                     )
-                    Spacer(modifier = Modifier.width(12.dp))
+                    Spacer(modifier = Modifier.width(14.dp))
                     Text(
                         text = label,
-                        style = EchoTextStyles.SheetBody.copy(fontSize = 15.sp),
+                        fontFamily = InterFontFamily,
+                        fontSize = 15.sp,
                         color = EchoColors.White,
+                    )
+                }
+                if (idx < items.lastIndex) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 50.dp)
+                            .height(0.5.dp)
+                            .background(Color.White.copy(alpha = 0.08f)),
                     )
                 }
             }

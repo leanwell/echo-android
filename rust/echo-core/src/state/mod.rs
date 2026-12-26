@@ -12,11 +12,12 @@ use tokio::task::AbortHandle;
 
 use crate::error::EchoBridgeError;
 use crate::models::{
-    ActiveDownload, AlbumItem, AppSettings, ArtistDetail, ArtistItem, CroppedArtworkInfo,
-    CustomPlaylist, EqSettings, EqSettingsBridge, ExpandedTab, KaraokeSettings, LoadStateStatus,
-    LyricsData, LyricsSettings, LyricsSource, LyricsSourceAttempt, MotionSettings,
-    ProgressThrottleMode, RepeatMode, SearchFilterTab, SearchResults, ShaderSettings,
-    TempStorageStats, Track, UiStateSnapshot,
+    ActiveDownload, AlbumItem, AppSettings, ArtistDetail, ArtistItem, AudioFocusMode, AudioQuality,
+    CroppedArtworkInfo, CustomPlaylist, EqSettings, EqSettingsBridge, ExpandedTab, KaraokeMethod,
+    KaraokeRuntimeStatus, KaraokeSettings, ListeningStats, LoadStateStatus, LyricsData,
+    LyricsSettings, LyricsSource, LyricsSourceAttempt, MotionSettings, ProgressThrottleMode,
+    RepeatMode, SearchFilterTab, SearchResults, ShaderSettings, StatsPeriod, TempStorageStats,
+    Track, UiStateSnapshot,
 };
 use crate::services::audio::{AudioCommand, AudioEvent, AudioHandle};
 use crate::services::lyrics::{LyricsFetchOptions, LyricsService};
@@ -378,6 +379,7 @@ struct MutableState {
     live_search_query: String,
     live_search_status: LoadStateStatus,
     live_search_results: SearchResults,
+    live_search_suggestions: Vec<String>,
     include_youtube_videos: bool,
 
     saved_tracks: Vec<Track>,
@@ -397,6 +399,7 @@ struct MutableState {
     position_ms: u64,
     duration_ms: u64,
     last_progress_at: Option<Instant>,
+    recorded_play_track_id: Option<String>,
 
     volume: f32,
     muted: bool,
@@ -410,10 +413,15 @@ struct MutableState {
 
     eq_settings: EqSettings,
     karaoke_settings: KaraokeSettings,
+    karaoke_status: KaraokeRuntimeStatus,
     shader_settings: ShaderSettings,
     motion_settings: MotionSettings,
     lyrics_settings: LyricsSettings,
     ui_scale: f32,
+    audio_focus_mode: AudioFocusMode,
+    offline_mode: bool,
+    stream_quality: AudioQuality,
+    download_quality: AudioQuality,
 
     expanded_open: bool,
     lyrics_status: LoadStateStatus,
@@ -462,6 +470,7 @@ impl MutableState {
             live_search_query: self.live_search_query.clone(),
             live_search_status: self.live_search_status.clone(),
             live_search_results: self.live_search_results.clone(),
+            live_search_suggestions: self.live_search_suggestions.clone(),
             include_youtube_videos: self.include_youtube_videos,
             saved_tracks: self.saved_tracks.clone(),
             saved_albums: self.saved_albums.clone(),
@@ -491,10 +500,15 @@ impl MutableState {
             last_expanded_tab: self.last_expanded_tab,
             eq_settings: self.eq_settings.to_bridge(),
             karaoke_settings: self.karaoke_settings,
+            karaoke_status: self.karaoke_status.clone(),
             shader_settings: self.shader_settings,
             motion_settings: self.motion_settings,
             lyrics_settings: self.lyrics_settings.clone(),
             ui_scale: self.ui_scale,
+            audio_focus_mode: self.audio_focus_mode,
+            offline_mode: self.offline_mode,
+            stream_quality: self.stream_quality,
+            download_quality: self.download_quality,
             expanded_open: self.expanded_open,
             lyrics_status: self.lyrics_status.clone(),
             lyrics: self.lyrics.clone(),
@@ -660,7 +674,7 @@ impl EchoCore {
         force_refresh: bool,
         target_source: Option<LyricsSource>,
     ) {
-        let (track, seq, cfg) = {
+        let (track, seq, cfg, offline_mode) = {
             let mut s = self.state.write();
             let Some(track) = s.queue.current_track().cloned() else {
                 s.lyrics = None;
@@ -680,7 +694,7 @@ impl EchoCore {
             if force_refresh && target_source.is_none() {
                 s.lyrics = None;
             }
-            (track, s.lyrics_seq, s.lyrics_settings.clone())
+            (track, s.lyrics_seq, s.lyrics_settings.clone(), s.offline_mode)
         };
         self.emit_snapshot();
 
@@ -690,6 +704,7 @@ impl EchoCore {
             let options = LyricsFetchOptions {
                 force_refresh,
                 target_source,
+                cache_only: offline_mode,
                 ..Default::default()
             };
             let res = core
@@ -704,29 +719,9 @@ impl EchoCore {
                 )
                 .await;
 
-            let res = match res {
-                Ok(mut outcome) => {
-                    if let Some(data) = outcome.data.take() {
-                        let enhanced = if cfg.translate_lyrics || cfg.romanize_lyrics {
-                            core.lyrics
-                                .enhance_lyrics(
-                                    data,
-                                    &cfg.translation_lang,
-                                    cfg.translate_lyrics,
-                                    cfg.romanize_lyrics,
-                                )
-                                .await
-                        } else {
-                            data
-                        };
-                        outcome.data = Some(enhanced);
-                    }
-                    Ok(outcome)
-                }
-                Err(err) => Err(err),
-            };
-
-            {
+            // Emit fetched lyrics immediately so the UI never stays stuck on "Loading..."
+            // while optional translation/romanization runs in the background.
+            let fetched_data_for_enhance = {
                 let mut s = core.state.write();
                 if s.lyrics_seq != seq {
                     return;
@@ -757,12 +752,14 @@ impl EchoCore {
                         }
                         match outcome.data {
                             Some(data) => {
-                                s.lyrics = Some(data);
+                                s.lyrics = Some(data.clone());
                                 s.lyrics_status = LoadStateStatus::Loaded;
+                                Some(data)
                             }
                             None => {
                                 s.lyrics = None;
                                 s.lyrics_status = LoadStateStatus::Idle;
+                                None
                             }
                         }
                     }
@@ -771,10 +768,38 @@ impl EchoCore {
                         s.lyrics_status = LoadStateStatus::Error {
                             message: err.to_string(),
                         };
+                        None
                     }
                 }
-            }
+            };
             core.emit_snapshot();
+
+            if let Some(data) = fetched_data_for_enhance
+                && !offline_mode
+                && (cfg.translate_lyrics || cfg.romanize_lyrics)
+            {
+                let enhanced = core
+                    .lyrics
+                    .enhance_lyrics(
+                        data,
+                        &cfg.translation_lang,
+                        cfg.translate_lyrics,
+                        cfg.romanize_lyrics,
+                    )
+                    .await;
+                let updated = {
+                    let mut s = core.state.write();
+                    if s.lyrics_seq == seq {
+                        s.lyrics = Some(enhanced);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if updated {
+                    core.emit_snapshot();
+                }
+            }
         });
         if let Some(prev) = self.tasks.lock().lyrics_abort.replace(task.abort_handle()) {
             prev.abort();
@@ -950,21 +975,94 @@ impl EchoCore {
 
     pub fn live_search(self: &Arc<Self>, query: String) {
         let sanitized = sanitize_search_query(&query);
-        let (seq, include_videos) = {
+        let (seq, include_videos, local_matches, offline_mode) = {
             let mut s = self.state.write();
             s.live_search_query = sanitized.clone();
             s.live_search_seq = s.live_search_seq.wrapping_add(1);
             if sanitized.chars().count() < 2 {
                 s.live_search_status = LoadStateStatus::Idle;
                 s.live_search_results = SearchResults::default();
+                s.live_search_suggestions.clear();
                 drop(s);
                 self.emit_snapshot();
                 return;
             }
+            let lower = sanitized.to_lowercase();
+            let local: Vec<String> = s
+                .search_history
+                .iter()
+                .filter(|h| h.to_lowercase().contains(&lower))
+                .take(3)
+                .cloned()
+                .collect();
+            if s.offline_mode {
+                let songs: Vec<Track> = s
+                    .downloaded_tracks
+                    .iter()
+                    .filter(|t| {
+                        t.title.to_lowercase().contains(&lower)
+                            || t.artist.to_lowercase().contains(&lower)
+                            || t.album
+                                .as_deref()
+                                .is_some_and(|a| a.to_lowercase().contains(&lower))
+                    })
+                    .cloned()
+                    .collect();
+                let mut sugs = local;
+                for t in &songs {
+                    if !sugs.iter().any(|existing| existing.eq_ignore_ascii_case(&t.title)) {
+                        sugs.push(t.title.clone());
+                    }
+                    if sugs.len() >= 6 {
+                        break;
+                    }
+                }
+                s.live_search_suggestions = sugs;
+                s.live_search_results = SearchResults {
+                    songs,
+                    ..Default::default()
+                };
+                s.live_search_status = LoadStateStatus::Loaded;
+                drop(s);
+                self.emit_snapshot();
+                return;
+            }
+            s.live_search_suggestions = local.clone();
             s.live_search_status = LoadStateStatus::Loading;
-            (s.live_search_seq, s.include_youtube_videos)
+            (s.live_search_seq, s.include_youtube_videos, local, s.offline_mode)
         };
+        let _ = offline_mode;
         self.emit_snapshot();
+
+        // Fast concurrent suggestion fetch (does not wait for full search).
+        let core_sug = Arc::clone(self);
+        let q_sug = sanitized.clone();
+        self.runtime.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            if core_sug.state.read().live_search_seq != seq {
+                return;
+            }
+            let remote = core_sug.ytm.search_suggestions(&q_sug).await;
+            if remote.is_empty() {
+                return;
+            }
+            let mut s = core_sug.state.write();
+            if s.live_search_seq != seq {
+                return;
+            }
+            let mut merged = local_matches;
+            for item in remote {
+                if !merged.iter().any(|existing| existing.eq_ignore_ascii_case(&item)) {
+                    merged.push(item);
+                }
+                if merged.len() >= 8 {
+                    break;
+                }
+            }
+            s.live_search_suggestions = merged;
+            drop(s);
+            core_sug.emit_snapshot();
+        });
 
         let core = Arc::clone(self);
         let task = self.runtime.spawn(async move {
@@ -1011,13 +1109,36 @@ impl EchoCore {
             s.search_query = sanitized.clone();
             s.search_filter = SearchFilterTab::All;
             s.search_seq = s.search_seq.wrapping_add(1);
-            s.search_status = LoadStateStatus::Loading;
             s.search_history.retain(|h| !h.eq_ignore_ascii_case(&sanitized));
             s.search_history.insert(0, sanitized.clone());
             s.search_history.truncate(MAX_SEARCH_HISTORY);
             if let Ok(json) = serde_json::to_string(&s.search_history) {
                 let _ = self.store.set_setting("search_history", &json);
             }
+            if s.offline_mode {
+                let lower = sanitized.to_lowercase();
+                let songs: Vec<Track> = s
+                    .downloaded_tracks
+                    .iter()
+                    .filter(|t| {
+                        t.title.to_lowercase().contains(&lower)
+                            || t.artist.to_lowercase().contains(&lower)
+                            || t.album
+                                .as_deref()
+                                .is_some_and(|a| a.to_lowercase().contains(&lower))
+                    })
+                    .cloned()
+                    .collect();
+                s.search_results = SearchResults {
+                    songs,
+                    ..Default::default()
+                };
+                s.search_status = LoadStateStatus::Loaded;
+                drop(s);
+                self.emit_snapshot();
+                return;
+            }
+            s.search_status = LoadStateStatus::Loading;
             (s.search_seq, s.include_youtube_videos)
         };
         self.emit_snapshot();
@@ -1187,6 +1308,7 @@ impl EchoCore {
             s.is_playing = false;
             s.is_buffering = false;
             s.last_progress_at = None;
+            s.recorded_play_track_id = None;
             s.needs_reload_on_resume = false;
         }
         self.emit_snapshot();
@@ -1196,8 +1318,23 @@ impl EchoCore {
         self.audio.send(AudioCommand::Pause);
     }
 
-    pub fn resume(&self) {
-        self.audio.send(AudioCommand::Resume);
+    pub fn resume(self: &Arc<Self>) {
+        let should_reload = {
+            let mut s = self.state.write();
+            if s.queue.current_track().is_some()
+                && (s.needs_reload_on_resume || (!s.is_playing && !s.is_buffering && s.position_ms == 0))
+            {
+                s.needs_reload_on_resume = false;
+                true
+            } else {
+                false
+            }
+        };
+        if should_reload {
+            self.start_playback_for_current(false);
+        } else {
+            self.audio.send(AudioCommand::Resume);
+        }
     }
 
     pub fn next_track(self: &Arc<Self>) {
@@ -1441,6 +1578,14 @@ impl EchoCore {
     }
 
     pub fn create_custom_playlist(&self, name: String) -> CustomPlaylist {
+        self.create_custom_playlist_with_track(name, None)
+    }
+
+    pub fn create_custom_playlist_with_track(
+        &self,
+        name: String,
+        initial_track: Option<Track>,
+    ) -> CustomPlaylist {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
@@ -1452,11 +1597,13 @@ impl EchoCore {
         } else {
             trimmed.to_string()
         };
+        let has_initial = initial_track.is_some();
+        let tracks = initial_track.into_iter().collect();
         let playlist = CustomPlaylist {
             id: format!("local-pl-{now_ms}"),
             name: final_name,
             cover_url: None,
-            tracks: Vec::new(),
+            tracks,
             created_at: now_secs,
             updated_at: now_secs,
         };
@@ -1466,8 +1613,14 @@ impl EchoCore {
         }
         let _ = self.store.save_custom_playlist(&playlist);
         self.emit_snapshot();
-        self.listener
-            .on_toast("Playlist created".to_string(), false);
+        self.listener.on_toast(
+            if has_initial {
+                "Playlist created & song added".to_string()
+            } else {
+                "Playlist created".to_string()
+            },
+            false,
+        );
         playlist
     }
 
@@ -1591,12 +1744,22 @@ impl EchoCore {
             }
             return Ok(Vec::new());
         }
+        if self.state.read().offline_mode {
+            let msg = "Offline Mode is on — cannot load online pages".to_string();
+            self.listener.on_toast(msg.clone(), false);
+            return Err(EchoBridgeError::Message(msg));
+        }
         self.runtime
             .block_on(self.ytm.fetch_collection_tracks(&item.id, item.is_playlist))
             .map_err(Into::into)
     }
 
     pub fn open_artist(&self, item: ArtistItem) -> Result<ArtistDetail, EchoBridgeError> {
+        if self.state.read().offline_mode {
+            let msg = "Offline Mode is on — cannot load online pages".to_string();
+            self.listener.on_toast(msg.clone(), false);
+            return Err(EchoBridgeError::Message(msg));
+        }
         self.runtime
             .block_on(self.ytm.fetch_artist_detail(&item.id))
             .map_err(Into::into)
@@ -1612,14 +1775,308 @@ impl EchoCore {
         self.emit_snapshot();
     }
 
-    pub fn update_karaoke(&self, settings: KaraokeSettings) {
+    pub fn get_listening_stats(&self) -> ListeningStats {
+        self.store.get_listening_stats().unwrap_or_default()
+    }
+
+    pub fn get_listening_stats_for_period(&self, period: StatsPeriod) -> ListeningStats {
+        self.store
+            .get_listening_stats_for_period(period)
+            .unwrap_or_default()
+    }
+
+    pub fn play_genre_radio(self: &Arc<Self>, genre: String) {
+        if self.state.read().offline_mode {
+            self.listener.on_toast(
+                "Offline Mode is on — genre radio requires internet".to_string(),
+                false,
+            );
+            return;
+        }
+        let genre_clean = genre.trim().to_string();
+        if genre_clean.is_empty() {
+            return;
+        }
+        let genre_lower = genre_clean.to_ascii_lowercase();
+        let core = Arc::clone(self);
+        self.runtime.spawn(async move {
+            let seed = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos() as usize)
+                .unwrap_or(0);
+            let current_id = core.state.read().queue.current_track().map(|t| t.id.clone());
+
+            // Echo Radio plays directly from user's top songs (no unrelated genre search).
+            if genre_lower == "echo radio" {
+                let stats = core
+                    .store
+                    .get_listening_stats_for_period(StatsPeriod::Monthly)
+                    .unwrap_or_default();
+                let mut pool: Vec<Track> = stats
+                    .top_tracks
+                    .into_iter()
+                    .map(|t| t.track)
+                    .collect();
+                if pool.is_empty() {
+                    let s = core.state.read();
+                    pool = if !s.saved_tracks.is_empty() {
+                        s.saved_tracks.clone()
+                    } else {
+                        s.home_picks.clone()
+                    };
+                }
+                let filtered: Vec<Track> = pool
+                    .iter()
+                    .filter(|t| current_id.as_deref() != Some(t.id.as_str()))
+                    .cloned()
+                    .collect();
+                let final_pool = if !filtered.is_empty() { filtered } else { pool };
+                let Some(chosen) = final_pool.get(seed % final_pool.len().max(1)).cloned() else {
+                    core.listener
+                        .on_toast("Play a few songs to unlock Echo Radio".to_string(), false);
+                    return;
+                };
+                core.state.write().radio_enabled = true;
+                core.play_track_with_radio(chosen);
+                return;
+            }
+
+            // Strictly language- and genre-specific queries (never blend unrelated user artists).
+            let (primary_q, fallback_q): (String, String) = match genre_lower.as_str() {
+                "pop" => (
+                    "english pop hits billboard top songs".to_string(),
+                    "top english pop music".to_string(),
+                ),
+                "original pilipino music" | "opm" => (
+                    "OPM tagalog hits philippines music".to_string(),
+                    "best pinoy opm songs".to_string(),
+                ),
+                "k-pop" | "kpop" => (
+                    "kpop hits korean pop official".to_string(),
+                    "top k-pop songs".to_string(),
+                ),
+                "rock" => (
+                    "classic rock alternative rock hits".to_string(),
+                    "best rock music".to_string(),
+                ),
+                "chill" => (
+                    "chill r&b lofi vibes".to_string(),
+                    "chill indie acoustic hits".to_string(),
+                ),
+                _ => (
+                    format!("{genre_clean} hits official music"),
+                    format!("{genre_clean} popular songs"),
+                ),
+            };
+
+            let mut songs = core
+                .ytm
+                .search(&primary_q, false)
+                .await
+                .map(|r| r.songs)
+                .unwrap_or_default();
+            if songs.is_empty() {
+                songs = core
+                    .ytm
+                    .search(&fallback_q, false)
+                    .await
+                    .map(|r| r.songs)
+                    .unwrap_or_default();
+            }
+            if songs.is_empty() {
+                core.listener
+                    .on_toast(format!("No tracks found for {genre_clean}"), false);
+                return;
+            }
+            let filtered: Vec<Track> = songs
+                .iter()
+                .filter(|t| current_id.as_deref() != Some(t.id.as_str()))
+                .cloned()
+                .collect();
+            let final_pool = if !filtered.is_empty() { filtered } else { songs };
+            let Some(chosen) = final_pool.get(seed % final_pool.len().max(1)).cloned() else {
+                return;
+            };
+            core.state.write().radio_enabled = true;
+            core.play_track_with_radio(chosen);
+        });
+    }
+
+    pub fn update_karaoke(self: &Arc<Self>, settings: KaraokeSettings) {
         let clamped = settings.clamped();
+        let prev = self.state.read().karaoke_settings;
         self.audio.set_karaoke(clamped);
         if let Ok(json) = serde_json::to_string(&clamped) {
             let _ = self.store.set_setting("karaoke_settings", &json);
         }
-        self.state.write().karaoke_settings = clamped;
+        let next_status = if !clamped.enabled {
+            KaraokeRuntimeStatus::Off
+        } else if clamped.method == KaraokeMethod::YtmInstrumental {
+            KaraokeRuntimeStatus::SearchingYtm
+        } else {
+            KaraokeRuntimeStatus::DspActive {
+                method: clamped.method,
+            }
+        };
+        {
+            let mut s = self.state.write();
+            s.karaoke_settings = clamped;
+            s.karaoke_status = next_status;
+        }
         self.emit_snapshot();
+
+        if clamped.enabled && clamped.method == KaraokeMethod::YtmInstrumental {
+            self.resolve_and_play_ytm_instrumental(clamped);
+        } else if prev.enabled
+            && prev.method == KaraokeMethod::YtmInstrumental
+            && (!clamped.enabled || clamped.method != KaraokeMethod::YtmInstrumental)
+        {
+            // Switching away from YTM instrumental reloads original track cleanly.
+            if self.state.read().queue.current_track().is_some() {
+                self.start_playback_for_current(false);
+            }
+        }
+    }
+
+    fn resolve_and_play_ytm_instrumental(self: &Arc<Self>, cfg: KaraokeSettings) {
+        let Some((track, start_pos_ms, was_playing, seq, quality)) = ({
+            let s = self.state.read();
+            s.queue.current_track().cloned().map(|t| {
+                (
+                    t,
+                    s.effective_position_ms(),
+                    s.is_playing,
+                    s.playback_seq,
+                    s.stream_quality,
+                )
+            })
+        }) else {
+            return;
+        };
+
+        let core = Arc::clone(self);
+        self.runtime.spawn(async move {
+            let (matched, candidates) = core
+                .ytm
+                .search_instrumental(
+                    &track.title,
+                    &track.artist,
+                    track.duration_secs,
+                    cfg.ytm_max_duration_diff_secs,
+                )
+                .await;
+
+            if core.state.read().playback_seq != seq
+                || !core.state.read().karaoke_settings.enabled
+                || core.state.read().karaoke_settings.method != KaraokeMethod::YtmInstrumental
+            {
+                return;
+            }
+
+            if let Some(inst_track) = matched {
+                match core
+                    .ytm
+                    .resolve_audio_stream_with_quality(&inst_track.id, quality)
+                    .await
+                {
+                    Ok(resolved) => {
+                        if core.state.read().playback_seq != seq {
+                            return;
+                        }
+                        core.state.write().karaoke_status = KaraokeRuntimeStatus::YtmMatched {
+                            matched: inst_track.clone(),
+                            candidates,
+                        };
+                        core.audio.send(AudioCommand::PlayUrlAt {
+                            track_id: track.id.clone(),
+                            url: resolved.url,
+                            user_agent: resolved.user_agent,
+                            content_length: resolved.content_length,
+                            format_hint: resolved.format_hint,
+                            duration_secs: inst_track.duration_secs.max(track.duration_secs),
+                            start_pos: Duration::from_millis(start_pos_ms),
+                            start_paused: !was_playing,
+                            bypass_dsp: true,
+                        });
+                        core.emit_snapshot();
+                        core.listener.on_toast(
+                            format!("Playing instrumental: {}", inst_track.title),
+                            false,
+                        );
+                        return;
+                    }
+                    Err(err) => {
+                        tracing::warn!("YTM instrumental stream resolve failed: {err}");
+                    }
+                }
+            }
+
+            // Fallback to configured DSP mode cleanly.
+            let reason = format!(
+                "No instrumental match within {}s — using DSP vocal removal",
+                cfg.ytm_max_duration_diff_secs
+            );
+            core.state.write().karaoke_status = KaraokeRuntimeStatus::YtmFallbackDsp {
+                reason: reason.clone(),
+                candidates,
+            };
+            core.emit_snapshot();
+            core.listener.on_toast(reason, false);
+        });
+    }
+
+    pub fn enhance_current_lyrics_in_place(self: &Arc<Self>) {
+        let Some((existing, cfg, seq)) = ({
+            let mut s = self.state.write();
+            match s.lyrics.clone() {
+                Some(lyrics) => {
+                    s.lyrics_seq = s.lyrics_seq.wrapping_add(1);
+                    Some((lyrics, s.lyrics_settings.clone(), s.lyrics_seq))
+                }
+                None => None,
+            }
+        }) else {
+            return;
+        };
+
+        let core = Arc::clone(self);
+        let task = self.runtime.spawn(async move {
+            let mut base = existing;
+            if !cfg.translate_lyrics {
+                for l in &mut base.lines {
+                    l.translation_text = None;
+                }
+            }
+            if !cfg.romanize_lyrics {
+                for l in &mut base.lines {
+                    l.romanization_text = None;
+                }
+            }
+            let enhanced = if cfg.translate_lyrics || cfg.romanize_lyrics {
+                core.lyrics
+                    .enhance_lyrics(
+                        base,
+                        &cfg.translation_lang,
+                        cfg.translate_lyrics,
+                        cfg.romanize_lyrics,
+                    )
+                    .await
+            } else {
+                base
+            };
+            {
+                let mut s = core.state.write();
+                if s.lyrics_seq != seq {
+                    return;
+                }
+                s.lyrics = Some(enhanced);
+                s.lyrics_status = LoadStateStatus::Loaded;
+            }
+            core.emit_snapshot();
+        });
+        if let Some(prev) = self.tasks.lock().lyrics_abort.replace(task.abort_handle()) {
+            prev.abort();
+        }
     }
 
     pub fn update_settings(self: &Arc<Self>, settings: AppSettings) {
@@ -1635,6 +2092,10 @@ impl EchoCore {
         let game_mode = settings.game_mode;
         let include_youtube_videos = settings.include_youtube_videos;
         let radio_enabled = settings.radio_enabled;
+        let audio_focus_mode = settings.audio_focus_mode;
+        let offline_mode = settings.offline_mode;
+        let stream_quality = settings.stream_quality;
+        let download_quality = settings.download_quality;
 
         self.audio.set_eq(eq.clone());
         self.audio.set_karaoke(karaoke);
@@ -1656,38 +2117,66 @@ impl EchoCore {
             game_mode,
             include_youtube_videos,
             radio_enabled,
+            audio_focus_mode,
+            offline_mode,
+            stream_quality,
+            download_quality,
         );
 
-        let (should_refetch_lyrics, force_refresh_lyrics, should_top_up_radio, active_search) = {
+        let (
+            should_refetch_lyrics,
+            should_re_enhance_lyrics,
+            should_top_up_radio,
+            active_search,
+            karaoke_ytm_triggered,
+        ) = {
             let mut s = self.state.write();
             let source_order_changed = s.lyrics_settings.source_order != lyrics_settings.source_order;
-            let lyrics_changed = source_order_changed
-                || s.lyrics_settings.translate_lyrics != lyrics_settings.translate_lyrics
-                || s.lyrics_settings.romanize_lyrics != lyrics_settings.romanize_lyrics
-                || s.lyrics_settings.translation_lang != lyrics_settings.translation_lang;
+            let enhance_changed =
+                s.lyrics_settings.translate_lyrics != lyrics_settings.translate_lyrics
+                    || s.lyrics_settings.romanize_lyrics != lyrics_settings.romanize_lyrics
+                    || s.lyrics_settings.translation_lang != lyrics_settings.translation_lang;
             let search_changed = s.include_youtube_videos != include_youtube_videos;
             let radio_turned_on = !s.radio_enabled && radio_enabled;
+            let prev_karaoke = s.karaoke_settings;
+            let ytm_now = karaoke.enabled
+                && karaoke.method == KaraokeMethod::YtmInstrumental
+                && (!prev_karaoke.enabled || prev_karaoke.method != KaraokeMethod::YtmInstrumental);
 
             s.ui_scale = ui_scale;
             s.lyrics_settings = lyrics_settings;
             s.shader_settings = shader_settings;
             s.motion_settings = motion_settings;
             s.karaoke_settings = karaoke;
+            if !karaoke.enabled {
+                s.karaoke_status = KaraokeRuntimeStatus::Off;
+            } else if ytm_now {
+                s.karaoke_status = KaraokeRuntimeStatus::SearchingYtm;
+            } else if karaoke.method != KaraokeMethod::YtmInstrumental {
+                s.karaoke_status = KaraokeRuntimeStatus::DspActive {
+                    method: karaoke.method,
+                };
+            }
             s.eq_settings = eq;
             s.crossfade_enabled = crossfade_enabled;
             s.crossfade_intensity = crossfade_intensity;
             s.game_mode = game_mode;
             s.include_youtube_videos = include_youtube_videos;
             s.radio_enabled = radio_enabled;
+            s.audio_focus_mode = audio_focus_mode;
+            s.offline_mode = offline_mode;
+            s.stream_quality = stream_quality;
+            s.download_quality = download_quality;
 
-            let refetch_lyrics =
-                lyrics_changed && s.expanded_open && s.queue.current_track().is_some();
+            let has_track = s.queue.current_track().is_some();
+            let refetch_lyrics = source_order_changed && s.expanded_open && has_track;
+            let re_enhance = !source_order_changed && enhance_changed && s.lyrics.is_some();
             let search_q = if search_changed && !s.search_query.is_empty() {
                 Some(s.search_query.clone())
             } else {
                 None
             };
-            (refetch_lyrics, source_order_changed, radio_turned_on, search_q)
+            (refetch_lyrics, re_enhance, radio_turned_on, search_q, ytm_now)
         };
 
         if game_mode {
@@ -1700,13 +2189,18 @@ impl EchoCore {
         self.emit_snapshot();
 
         if should_refetch_lyrics {
-            self.fetch_lyrics_for_current(force_refresh_lyrics, None);
+            self.fetch_lyrics_for_current(true, None);
+        } else if should_re_enhance_lyrics {
+            self.enhance_current_lyrics_in_place();
         }
         if should_top_up_radio {
             self.maybe_top_up_radio();
         }
         if let Some(q) = active_search {
             self.submit_search(q);
+        }
+        if karaoke_ytm_triggered {
+            self.resolve_and_play_ytm_instrumental(karaoke);
         }
     }
 
@@ -1832,13 +2326,14 @@ impl EchoCore {
         self.listener
             .on_toast(format!("Downloading \"{}\"", track.title), false);
 
+        let dl_quality = self.state.read().download_quality;
         let core = Arc::clone(self);
         self.runtime.spawn(async move {
             let last_emitted = AtomicU32::new(0.0f32.to_bits());
             let result: Result<(String, u64, Option<String>), String> = async {
                 let resolved = core
                     .ytm
-                    .resolve_audio_stream(&track.id)
+                    .resolve_audio_stream_for_track(&track, dl_quality)
                     .await
                     .map_err(|e| e.to_string())?;
                 if cancel_flag.load(Ordering::Acquire) {
@@ -1908,6 +2403,24 @@ impl EchoCore {
                     core.emit_snapshot();
                     core.listener
                         .on_toast(format!("Downloaded \"{}\"", track.title), false);
+
+                    // Cache lyrics alongside the downloaded audio for full offline playback.
+                    let lyrics_core = Arc::clone(&core);
+                    let lyrics_track = track.clone();
+                    let lyrics_cfg = core.state.read().lyrics_settings.clone();
+                    core.runtime.spawn(async move {
+                        let _ = lyrics_core
+                            .lyrics
+                            .fetch_lyrics_with_options(
+                                &lyrics_track.id,
+                                &lyrics_track.title,
+                                &lyrics_track.artist,
+                                lyrics_track.duration_secs,
+                                &lyrics_cfg.source_order,
+                                LyricsFetchOptions::default(),
+                            )
+                            .await;
+                    });
                 }
                 Err(err) => {
                     let was_cancelled = cancel_flag.load(Ordering::Acquire);
@@ -2082,8 +2595,13 @@ impl EchoCore {
             s.is_playing = false;
             s.needs_reload_on_resume = false;
             s.position_ms = 0;
-            s.duration_ms = u64::from(track.duration_secs) * 1000;
+            s.duration_ms = if track.duration_secs > 1 {
+                u64::from(track.duration_secs) * 1000
+            } else {
+                0
+            };
             s.last_progress_at = None;
+            s.recorded_play_track_id = None;
             let track_changed = s.lyrics_track_id.as_deref() != Some(track.id.as_str());
             if track_changed {
                 s.lyrics = None;
@@ -2119,7 +2637,10 @@ impl EchoCore {
             return;
         }
 
-        let _ = self.store.record_play(&track);
+        let (offline_mode, stream_quality) = {
+            let s = self.state.read();
+            (s.offline_mode, s.stream_quality)
+        };
 
         if let Ok(Some(rec)) = self.store.get_downloaded_track(&track.id) {
             let path = std::path::PathBuf::from(&rec.file_path);
@@ -2132,10 +2653,25 @@ impl EchoCore {
                     duration_secs: track.duration_secs,
                     crossfade_in,
                 });
-                self.schedule_prefetch();
-                self.spawn_metadata_enrichment(track);
+                if !offline_mode {
+                    self.schedule_prefetch();
+                    self.spawn_metadata_enrichment(track);
+                }
                 return;
             }
+        }
+
+        if offline_mode {
+            if !crossfade_in {
+                self.audio.send(AudioCommand::Stop);
+            }
+            self.state.write().is_buffering = false;
+            self.emit_snapshot();
+            self.listener.on_toast(
+                format!("\"{}\" isn't downloaded (Offline Mode is on)", track.title),
+                true,
+            );
+            return;
         }
 
         if let Some(cached) = self.audio.get_cached(&track.id) {
@@ -2159,7 +2695,11 @@ impl EchoCore {
         let core = Arc::clone(self);
         let track_for_play = track.clone();
         let task = self.runtime.spawn(async move {
-            match core.ytm.resolve_audio_stream(&track_for_play.id).await {
+            match core
+                .ytm
+                .resolve_audio_stream_for_track(&track_for_play, stream_quality)
+                .await
+            {
                 Ok(resolved) => {
                     if core.state.read().playback_seq != seq {
                         return;
@@ -2356,15 +2896,23 @@ impl EchoCore {
 
         let core = Arc::clone(self);
         let task = self.runtime.spawn(async move {
-            let mut fetched = core
-                .ytm
-                .fetch_up_next(&seed.id, seed.artist_id.as_deref())
-                .await
-                .unwrap_or_default();
+            let offline_mode = core.state.read().offline_mode;
+            let mut fetched = if offline_mode {
+                core.state.read().downloaded_tracks.clone()
+            } else {
+                core.ytm
+                    .fetch_up_next(&seed.id, seed.artist_id.as_deref())
+                    .await
+                    .unwrap_or_default()
+            };
 
             if fetched.is_empty() {
                 let s = core.state.read();
-                if !s.search_results.videos.is_empty() {
+                if offline_mode || s.downloaded_track_ids.contains(&seed.id) {
+                    if !s.downloaded_tracks.is_empty() {
+                        fetched = s.downloaded_tracks.clone();
+                    }
+                } else if !s.search_results.videos.is_empty() {
                     fetched = s.search_results.videos.clone();
                 } else if !s.live_search_results.videos.is_empty() {
                     fetched = s.live_search_results.videos.clone();
@@ -2379,7 +2927,12 @@ impl EchoCore {
                     return;
                 }
                 s.radio_fetching = false;
-                let home_fallback = s.home_picks.clone();
+                let offline_only = s.offline_mode;
+                let home_fallback = if offline_only {
+                    s.downloaded_tracks.clone()
+                } else {
+                    s.home_picks.clone()
+                };
                 let mut added = if !fetched.is_empty() {
                     s.queue.append_up_next(fetched.clone())
                 } else {
@@ -2467,21 +3020,49 @@ fn spawn_audio_event_loop(core: Arc<EchoCore>, mut audio_rx: UnboundedReceiver<A
                     position_ms,
                     duration_ms,
                 } => {
-                    let matches_current = {
+                    let (matches_current, track_dur_changed, qualified_track_to_record) = {
                         let mut s = core.state.write();
+                        let mut dur_changed = false;
+                        let mut record_now: Option<Track> = None;
                         if s.queue.current_track().is_some_and(|t| t.id == track_id) {
                             s.position_ms = position_ms;
                             if duration_ms > 0 {
                                 s.duration_ms = duration_ms;
+                                if let Some(idx) = s.queue.current_index
+                                    && let Some(cur) = s.queue.tracks.get_mut(idx)
+                                    && (cur.duration_secs <= 1
+                                        || (duration_ms > 1_500
+                                            && (u64::from(cur.duration_secs) * 1000)
+                                                .abs_diff(duration_ms)
+                                                > 5_000))
+                                {
+                                    cur.duration_secs = (duration_ms / 1000).max(1) as u32;
+                                    dur_changed = true;
+                                }
+                            }
+                            if position_ms >= 30_000
+                                && s.recorded_play_track_id.as_deref() != Some(track_id.as_str())
+                            {
+                                s.recorded_play_track_id = Some(track_id.clone());
+                                if let Some(mut cur) = s.queue.current_track().cloned() {
+                                    cur.duration_secs = cur.duration_secs.max(30);
+                                    record_now = Some(cur);
+                                }
                             }
                             s.last_progress_at = Some(Instant::now());
-                            true
+                            (true, dur_changed, record_now)
                         } else {
-                            false
+                            (false, false, None)
                         }
                     };
+                    if let Some(track) = qualified_track_to_record {
+                        let _ = core.store.record_play(&track);
+                    }
                     if !matches_current {
                         continue;
+                    }
+                    if track_dur_changed {
+                        core.emit_snapshot();
                     }
 
                     let mode = u8_to_progress_mode(core.progress_mode.load(Ordering::Relaxed));
@@ -2489,7 +3070,7 @@ fn spawn_audio_event_loop(core: Arc<EchoCore>, mut audio_rx: UnboundedReceiver<A
                         ProgressThrottleMode::Expanded30Hz => Some(Duration::from_millis(33)),
                         ProgressThrottleMode::Browse4Hz => Some(Duration::from_millis(250)),
                         ProgressThrottleMode::GameMode1Hz => Some(Duration::from_millis(1000)),
-                        ProgressThrottleMode::Background0Hz => None,
+                        ProgressThrottleMode::Background0Hz => Some(Duration::from_millis(2000)),
                     };
                     if let Some(interval) = min_interval
                         && last_progress_emit.elapsed() >= interval
@@ -2548,6 +3129,7 @@ fn spawn_audio_event_loop(core: Arc<EchoCore>, mut audio_rx: UnboundedReceiver<A
                             s.is_playing = false;
                             s.position_ms = 0;
                             s.last_progress_at = None;
+            s.recorded_play_track_id = None;
                             if s.radio_enabled {
                                 s.is_buffering = true;
                                 s.radio_resume_on_append = true;
@@ -2571,6 +3153,7 @@ fn spawn_audio_event_loop(core: Arc<EchoCore>, mut audio_rx: UnboundedReceiver<A
                         s.is_playing = false;
                         s.needs_reload_on_resume = false;
                         s.last_progress_at = None;
+            s.recorded_play_track_id = None;
                     }
                     core.emit_snapshot();
                     core.listener
@@ -2606,6 +3189,8 @@ fn format_hint_from_str(hint: Option<&str>) -> Option<&'static str> {
         Some("opus") => Some("opus"),
         Some("mp4") => Some("mp4"),
         Some("ogg") => Some("ogg"),
+        Some("mp3") => Some("mp3"),
+        Some("mkv") => Some("mkv"),
         _ => None,
     }
 }
@@ -2800,6 +3385,29 @@ fn load_initial_state(store: &LocalStore) -> MutableState {
         .and_then(|v| serde_json::from_str::<LyricsSettings>(&v).ok())
         .unwrap_or_default();
     lyrics_settings.normalize_sources();
+    let audio_focus_mode = store
+        .get_setting("audio_focus_mode")
+        .ok()
+        .flatten()
+        .and_then(|v| serde_json::from_str::<AudioFocusMode>(&v).ok())
+        .unwrap_or(AudioFocusMode::Pause);
+    let offline_mode = store
+        .get_setting("offline_mode")
+        .ok()
+        .flatten()
+        .is_some_and(|v| v == "1");
+    let stream_quality = store
+        .get_setting("stream_quality")
+        .ok()
+        .flatten()
+        .and_then(|v| serde_json::from_str::<AudioQuality>(&v).ok())
+        .unwrap_or(AudioQuality::Auto);
+    let download_quality = store
+        .get_setting("download_quality")
+        .ok()
+        .flatten()
+        .and_then(|v| serde_json::from_str::<AudioQuality>(&v).ok())
+        .unwrap_or(AudioQuality::High);
 
     MutableState {
         home_status,
@@ -2818,6 +3426,7 @@ fn load_initial_state(store: &LocalStore) -> MutableState {
         live_search_query: String::new(),
         live_search_status: LoadStateStatus::Idle,
         live_search_results: SearchResults::default(),
+        live_search_suggestions: Vec::new(),
         include_youtube_videos,
         saved_tracks,
         saved_albums,
@@ -2835,6 +3444,7 @@ fn load_initial_state(store: &LocalStore) -> MutableState {
         position_ms: 0,
         duration_ms: 0,
         last_progress_at: None,
+        recorded_play_track_id: None,
         volume,
         muted,
         shuffle,
@@ -2846,10 +3456,21 @@ fn load_initial_state(store: &LocalStore) -> MutableState {
         last_expanded_tab,
         eq_settings,
         karaoke_settings,
+        karaoke_status: if karaoke_settings.enabled {
+            KaraokeRuntimeStatus::DspActive {
+                method: karaoke_settings.method,
+            }
+        } else {
+            KaraokeRuntimeStatus::Off
+        },
         shader_settings,
         motion_settings,
         lyrics_settings,
         ui_scale,
+        audio_focus_mode,
+        offline_mode,
+        stream_quality,
+        download_quality,
         expanded_open: false,
         lyrics_status: LoadStateStatus::Idle,
         lyrics: None,
@@ -2882,6 +3503,10 @@ fn persist_app_settings(
     game_mode: bool,
     include_youtube_videos: bool,
     radio_enabled: bool,
+    audio_focus_mode: AudioFocusMode,
+    offline_mode: bool,
+    stream_quality: AudioQuality,
+    download_quality: AudioQuality,
 ) {
     let _ = store.set_setting("ui_scale", &format!("{ui_scale:.2}"));
     if let Ok(json) = serde_json::to_string(lyrics_settings) {
@@ -2907,6 +3532,16 @@ fn persist_app_settings(
         if include_youtube_videos { "1" } else { "0" },
     );
     let _ = store.set_setting("radio_enabled", if radio_enabled { "1" } else { "0" });
+    if let Ok(json) = serde_json::to_string(&audio_focus_mode) {
+        let _ = store.set_setting("audio_focus_mode", &json);
+    }
+    let _ = store.set_setting("offline_mode", if offline_mode { "1" } else { "0" });
+    if let Ok(json) = serde_json::to_string(&stream_quality) {
+        let _ = store.set_setting("stream_quality", &json);
+    }
+    if let Ok(json) = serde_json::to_string(&download_quality) {
+        let _ = store.set_setting("download_quality", &json);
+    }
 }
 
 #[cfg(test)]
@@ -2925,6 +3560,7 @@ mod tests {
             duration_secs: 180,
             thumbnail_url: None,
             is_video: false,
+            is_explicit: false,
         }
     }
 
@@ -3051,6 +3687,10 @@ mod tests {
             true,
             false,
             false,
+            AudioFocusMode::Pause,
+            false,
+            AudioQuality::Auto,
+            AudioQuality::High,
         );
 
         let reloaded = load_initial_state(&store);

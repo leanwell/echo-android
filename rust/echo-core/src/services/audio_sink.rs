@@ -206,16 +206,16 @@ fn spawn_pcm_pump(
 
         let requested_id = target_device_id.load(Ordering::Acquire);
         let seen_flush_gen = flush_gen.load(Ordering::Acquire);
-        let build_stream = |dev_id: i32| {
+        let build_stream = |dev_id: i32, perf_mode: PerformanceMode, cons_in: ringbuf::HeapCons<f32>| {
             let callback = OboeRingCallback {
-                cons: actual_cons,
+                cons: cons_in,
                 needs_reopen: needs_reopen.clone(),
                 flush_gen: flush_gen.clone(),
                 seen_flush_gen,
                 primed: false,
             };
             let mut builder = AudioStreamBuilder::default()
-                .set_performance_mode(PerformanceMode::PowerSaving)
+                .set_performance_mode(perf_mode)
                 .set_sharing_mode(SharingMode::Shared)
                 .set_usage(Usage::Media)
                 .set_content_type(ContentType::Music)
@@ -228,19 +228,29 @@ fn spawn_pcm_pump(
             builder.set_callback(callback).open_stream()
         };
 
-        // Note: `actual_cons` is moved into `build_stream`; if a requested device fails to open,
-        // recreate a fresh ringbuffer in the caller via `needs_reopen` or fall back cleanly on reopen.
-        match build_stream(requested_id) {
+        // Try PowerSaving first; if that fails (e.g. BT SCO / emulator / HAL quirk), retry with
+        // PerformanceMode::None on a fresh ringbuffer.
+        match build_stream(requested_id, PerformanceMode::PowerSaving, actual_cons) {
             Ok(stream) => Ok((stream, prod)),
-            Err(err) => {
+            Err(first_err) => {
+                tracing::warn!(
+                    "Oboe PowerSaving open_stream failed for device_id={requested_id} ({first_err:?}); retrying PerformanceMode::None"
+                );
+                let fallback_rb = HeapRb::<f32>::new(RING_CAPACITY_SAMPLES);
+                let (fb_prod, fb_cons) = fallback_rb.split();
+                let fb_dev = if requested_id > 0 { 0 } else { requested_id };
                 if requested_id > 0 {
-                    tracing::warn!(
-                        "Oboe open_stream failed for device_id={requested_id} ({err:?}); resetting to default device"
-                    );
                     target_device_id.store(0, Ordering::Release);
-                    needs_reopen.store(true, Ordering::Release);
                 }
-                Err(AudioError::Device(format!("Oboe open_stream failed: {err:?}")))
+                match build_stream(fb_dev, PerformanceMode::None, fb_cons) {
+                    Ok(stream) => Ok((stream, Some(fb_prod))),
+                    Err(err) => {
+                        if requested_id > 0 {
+                            needs_reopen.store(true, Ordering::Release);
+                        }
+                        Err(AudioError::Device(format!("Oboe open_stream failed: {err:?}")))
+                    }
+                }
             }
         }
     }

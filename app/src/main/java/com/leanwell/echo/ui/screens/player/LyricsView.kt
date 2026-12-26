@@ -236,6 +236,7 @@ fun LyricsView(
     onUserScroll: () -> Unit = {},
     resumeAutoScrollNonce: Int = 0,
     onManualScrollStateChange: ((Boolean) -> Unit)? = null,
+    onLineLongPress: ((Int, List<String>) -> Unit)? = null,
 ) {
     val activeTheme = lyricsSettings?.theme ?: theme
     val motion = remember(activeTheme) { themeMotion(activeTheme) }
@@ -486,8 +487,9 @@ fun LyricsView(
         LyricsAlign.CENTER -> true
         null -> activeTheme == LyricsTheme.LUCID
     }
-    // Scale desktop font sizes cleanly for mobile viewports while preserving theme hierarchy
-    val mobileFontScale = 0.80f
+    // Scale desktop font sizes cleanly for phone vs tablet viewports while preserving theme hierarchy
+    val layoutMetrics = com.leanwell.echo.ui.util.rememberEchoLayoutMetrics()
+    val mobileFontScale = layoutMetrics.lyricsFontScale
     val rawThemeFont = lyricsSettings?.fontSize ?: when (activeTheme) {
         LyricsTheme.SPOTLIGHT -> 36f
         LyricsTheme.HDR, LyricsTheme.APPLE_MUSIC -> 34f
@@ -753,33 +755,45 @@ fun LyricsView(
         val currentEmptyTap by rememberUpdatedState(onEmptySpaceTap)
         val currentOnUserScroll by rememberUpdatedState(onUserScroll)
         val currentOffsetMs by rememberUpdatedState(effectiveOffsetMs)
+        val currentOnLineLongPress by rememberUpdatedState(onLineLongPress)
 
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .pointerInput(isPlain) {
-                    detectTapGestures { offset ->
-                        val hitY = offset.y + scrollAnim.value
-                        val hitIdx = currentItems.indexOfFirst { item ->
-                            hitY >= item.yTopPx - 10f && hitY <= item.yTopPx + item.totalHeightPx + 10f
-                        }
-                        if (hitIdx in currentItems.indices) {
-                            val item = currentItems[hitIdx]
-                            if (!isPlain) {
-                                isManualOverride = false
-                                val seekTarget = (item.line.startMs - currentOffsetMs).coerceAtLeast(0L)
-                                if (currentSeek != null) {
-                                    currentSeek?.invoke(seekTarget)
+                    detectTapGestures(
+                        onTap = { offset ->
+                            val hitY = offset.y + scrollAnim.value
+                            val hitIdx = currentItems.indexOfFirst { item ->
+                                hitY >= item.yTopPx - 10f && hitY <= item.yTopPx + item.totalHeightPx + 10f
+                            }
+                            if (hitIdx in currentItems.indices) {
+                                val item = currentItems[hitIdx]
+                                if (!isPlain) {
+                                    isManualOverride = false
+                                    val seekTarget = (item.line.startMs - currentOffsetMs).coerceAtLeast(0L)
+                                    if (currentSeek != null) {
+                                        currentSeek?.invoke(seekTarget)
+                                    } else {
+                                        currentLines.getOrNull(hitIdx)?.let { currentOnLineClick(it) }
+                                    }
                                 } else {
-                                    currentLines.getOrNull(hitIdx)?.let { currentOnLineClick(it) }
+                                    currentEmptyTap()
                                 }
                             } else {
                                 currentEmptyTap()
                             }
-                        } else {
-                            currentEmptyTap()
-                        }
-                    }
+                        },
+                        onLongPress = { offset ->
+                            val cb = currentOnLineLongPress ?: return@detectTapGestures
+                            val hitY = offset.y + scrollAnim.value
+                            val hitIdx = currentItems.indexOfFirst { item ->
+                                hitY >= item.yTopPx - 10f && hitY <= item.yTopPx + item.totalHeightPx + 10f
+                            }.takeIf { it in currentItems.indices } ?: return@detectTapGestures
+                            val allTexts = currentItems.map { it.line.text }
+                            cb(hitIdx, allTexts)
+                        },
+                    )
                 }
                 .pointerInput(maxScrollPx) {
                     val tracker = VelocityTracker()

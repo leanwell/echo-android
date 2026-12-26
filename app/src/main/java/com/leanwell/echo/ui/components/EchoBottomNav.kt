@@ -182,7 +182,12 @@ private fun ExpandedEchoBottomNav(
     showSettingsUpdateBadge: Boolean,
     onSelectTab: (NavTab) -> Unit,
 ) {
-    val navScale = if (isLandscape) 1.25f else 1f
+    val layoutMetrics = com.leanwell.echo.ui.util.rememberEchoLayoutMetrics()
+    val navScale = when {
+        isLandscape -> 1.25f
+        layoutMetrics.isTablet -> 1.18f
+        else -> 1f
+    }
     val navWidthDp = 289f * navScale
     val indicatorWidthDp = 70f * navScale
     val selectedIndex = navTabSpecs.indexOfFirst { it.tab == currentTab }.coerceAtLeast(0)

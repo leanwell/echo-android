@@ -38,6 +38,7 @@ import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.leanwell.echo.R
 import com.leanwell.echo.model.Track
 import com.leanwell.echo.ui.glass.GlassTarget
@@ -92,12 +93,20 @@ fun TopPickCard(
     glassStyle: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
-    val cardShape = RoundedCornerShape(12.dp)
-    val containerColor = if (track.isPurpleCard) EchoColors.EchoPurple else EchoColors.DarkSurface
+    val cardShape = RoundedCornerShape(18.dp)
+    val dominant = com.leanwell.echo.ui.util.rememberDominantArtworkColor(
+        url = track.thumbnailUrl,
+        fallback = Color(0xFF141416),
+    )
+    val containerColor = if (track.isPurpleCard) {
+        dominant
+    } else {
+        Color(0xFF141416)
+    }
     Box(
         modifier = modifier
-            .width(170.dp)
-            .height(230.dp)
+            .width(212.dp)
+            .height(282.dp)
             .clip(cardShape)
             .then(
                 if (glassStyle) {
@@ -137,80 +146,77 @@ fun TopPickCard(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(5.dp),
+                .padding(10.dp),
         ) {
-        if (!track.thumbnailUrl.isNullOrBlank() || track.coverRes != null) {
-            EchoArtwork(
-                url = track.thumbnailUrl,
-                contentDescription = track.title,
-                fallbackRes = track.coverRes,
-                modifier = Modifier
-                    .width(160.dp)
-                    .height(179.dp)
-                    .clip(RoundedCornerShape(8.dp)),
-            )
-        } else {
-            Box(
-                modifier = Modifier
-                    .width(160.dp)
-                    .height(179.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(EchoColors.White),
-            )
-        }
-
-        Spacer(modifier = Modifier.height(7.dp))
-
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 3.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = track.title,
-                style = EchoTextStyles.CardTitle,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            if (!track.isPlaylist) {
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                    text = TimeFormat.formatMmSs(track.durationSecs.toLong()),
-                    style = EchoTextStyles.CardMeta,
-                    maxLines = 1,
+            if (!track.thumbnailUrl.isNullOrBlank() || track.coverRes != null) {
+                EchoArtwork(
+                    url = track.thumbnailUrl,
+                    contentDescription = track.title,
+                    fallbackRes = track.coverRes,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(206.dp)
+                        .clip(RoundedCornerShape(12.dp)),
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(206.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color(0xFF232328)),
                 )
             }
-        }
 
-        Spacer(modifier = Modifier.height(2.dp))
+            Spacer(modifier = Modifier.height(10.dp))
 
-        if (track.isPlaylist) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                modifier = Modifier.padding(horizontal = 2.dp),
+            ) {
+                Text(
+                    text = track.title,
+                    style = EchoTextStyles.CardTitle.copy(
+                        fontSize = 15.sp,
+                        fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
+                    ),
+                    color = EchoColors.White,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (track.isExplicit) {
+                    ExplicitBadgeIcon(sizeDp = 13)
+                }
+            }
+
+            Spacer(modifier = Modifier.height(3.dp))
+
+            val metaLine = if (track.isPlaylist) {
+                TimeFormat.formatMmSs(track.durationSecs.toLong())
+            } else {
+                listOfNotNull(
+                    track.artist.takeIf { it.isNotBlank() },
+                    track.album?.takeIf { it.isNotBlank() && it != track.title },
+                    track.year?.takeIf { it.isNotBlank() },
+                ).joinToString("   ")
+            }
             Text(
-                text = TimeFormat.formatMmSs(track.durationSecs.toLong()),
-                style = EchoTextStyles.CardMeta,
-                maxLines = 1,
-                modifier = Modifier.padding(horizontal = 3.dp),
-            )
-        } else {
-            val metaParts = listOfNotNull(track.artist.takeIf { it.isNotBlank() }, track.album, track.year)
-            Text(
-                text = metaParts.joinToString("  "),
-                style = EchoTextStyles.CardMeta,
+                text = metaLine,
+                style = EchoTextStyles.CardMeta.copy(fontSize = 12.sp),
+                color = EchoColors.White.copy(alpha = 0.72f),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(horizontal = 3.dp),
+                modifier = Modifier.padding(horizontal = 2.dp),
             )
-        }
         }
     }
 }
 
 /**
- * Square 150x150dp card matching Figma `Recently Played` / `Saved Songs` / `Saved Playlist`,
- * with enlarged 30dp touch targets on Save and More icons and filled/outline bookmark states.
+ * Clean borderless square card matching Figma `04_Main_Dashboard_Mobile` (`Recently Played`):
+ * 154dp rounded artwork with title & artist cleanly underneath (no scrim or overlay buttons).
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -223,95 +229,59 @@ fun RecentCard(
     modifier: Modifier = Modifier,
 ) {
     var moreAnchor by remember { mutableStateOf(Offset.Zero) }
-    Box(
+    Column(
         modifier = modifier
-            .size(150.dp)
-            .clip(RoundedCornerShape(12.dp))
-            .background(EchoColors.CardPlaceholder)
+            .width(154.dp)
+            .onGloballyPositioned { coords -> moreAnchor = coords.positionInRoot() }
             .combinedClickable(
                 onClick = onClick,
                 onLongClick = { onMoreClick(moreAnchor) },
             ),
     ) {
-        if (!track.thumbnailUrl.isNullOrBlank() || track.coverRes != null) {
-            EchoArtwork(
-                url = track.thumbnailUrl,
-                contentDescription = track.title,
-                fallbackRes = track.coverRes,
-                modifier = Modifier.fillMaxSize(),
-            )
-        }
-
-        // Bottom gradient scrim (height 84dp matching Figma `album art description bg`)
         Box(
             modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .height(84.dp)
-                .background(
-                    Brush.verticalGradient(
-                        colors = listOf(EchoColors.CardScrimStart, EchoColors.CardScrimEnd),
-                    ),
-                ),
-        )
-
-        Row(
-            modifier = Modifier
-                .align(Alignment.BottomStart)
-                .fillMaxWidth()
-                .padding(start = 8.dp, end = 4.dp, bottom = 4.dp),
-            verticalAlignment = Alignment.Bottom,
+                .size(154.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(Color(0xFF1C1C1E)),
         ) {
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(bottom = 4.dp),
-            ) {
-                Text(
-                    text = track.title,
-                    style = EchoTextStyles.CardTitle,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(
-                    text = track.artist,
-                    style = EchoTextStyles.CardMeta,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+            if (!track.thumbnailUrl.isNullOrBlank() || track.coverRes != null) {
+                EchoArtwork(
+                    url = track.thumbnailUrl,
+                    contentDescription = track.title,
+                    fallbackRes = track.coverRes,
+                    modifier = Modifier.fillMaxSize(),
                 )
             }
-            Box(
-                modifier = Modifier
-                    .size(30.dp)
-                    .clickable(onClick = onToggleSave),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    painter = painterResource(
-                        if (isSaved) R.drawable.ic_star_filled else R.drawable.ic_star_outline,
-                    ),
-                    contentDescription = if (isSaved) "Saved" else "Save",
-                    tint = EchoColors.White,
-                    modifier = Modifier.size(15.dp),
-                )
+        }
+        Spacer(modifier = Modifier.height(8.dp))
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                text = track.title,
+                style = EchoTextStyles.CardTitle.copy(
+                    fontSize = 14.sp,
+                    fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+                ),
+                color = EchoColors.White,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            if (track.isExplicit) {
+                ExplicitBadgeIcon(sizeDp = 12)
             }
-            Box(
-                modifier = Modifier
-                    .size(30.dp)
-                    .onGloballyPositioned { coords ->
-                        moreAnchor = coords.positionInRoot()
-                    }
-                    .clickable { onMoreClick(moreAnchor) },
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    painter = painterResource(R.drawable.ic_more_vert),
-                    contentDescription = "More options",
-                    tint = EchoColors.White,
-                    modifier = Modifier.size(15.dp),
-                )
-            }
+        }
+        if (track.artist.isNotBlank()) {
+            Spacer(modifier = Modifier.height(1.dp))
+            Text(
+                text = track.artist,
+                style = EchoTextStyles.CardMeta.copy(fontSize = 12.sp),
+                color = Color(0xFF9A9AA0),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }

@@ -15,7 +15,7 @@ use serde_json::json;
 use tokio::sync::RwLock;
 
 use crate::error::YtmError;
-use crate::models::{AlbumItem, ArtistDetail, ArtistItem, SearchResults, Track};
+use crate::models::{AlbumItem, ArtistDetail, ArtistItem, AudioQuality, SearchResults, Track};
 
 pub const MAX_SEARCH_QUERY_CHARS: usize = 160;
 pub const MIN_YT_VIDEO_DURATION_SECS: u32 = 30;
@@ -31,6 +31,20 @@ fn is_disallowed_query_char(ch: char) -> bool {
                 | '\u{2066}'..='\u{2069}'
                 | '\u{FEFF}'
         )
+}
+
+fn url_encode_query(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 2);
+    for b in input.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*b as char);
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
 }
 
 /// Sanitizes search input by removing control/bidi/zero-width characters, collapsing
@@ -211,18 +225,13 @@ impl YouTubeMusicService {
             ytm_videos_res,
             yt_videos_res,
             yt_channels_res,
+            explicit_ids,
         ) = tokio::join!(
             q.music_search_tracks(trimmed),
             q.music_search_albums(trimmed),
             q.music_search_playlists(trimmed, false),
             q.music_search_artists(trimmed),
-            async {
-                if include_youtube_videos {
-                    Some(q.music_search_videos(trimmed).await)
-                } else {
-                    None
-                }
-            },
+            q.music_search_videos(trimmed),
             async {
                 if include_youtube_videos {
                     Some(q.search_filter::<RpVideo, _>(trimmed, &yt_filter).await)
@@ -240,10 +249,11 @@ impl YouTubeMusicService {
                     None
                 }
             },
+            self.fetch_ytm_explicit_ids(trimmed),
         );
 
         let ytm_videos: Vec<Track> = ytm_videos_res
-            .and_then(Result::ok)
+            .ok()
             .map(|r| r.items.items.into_iter().filter_map(map_ytm_video).collect())
             .unwrap_or_default();
 
@@ -258,7 +268,7 @@ impl YouTubeMusicService {
             })
             .unwrap_or_default();
 
-        let songs: Vec<Track> = match songs_res {
+        let mut songs: Vec<Track> = match songs_res {
             Ok(r) => r.items.items.into_iter().map(map_track).collect(),
             Err(e) => {
                 if ytm_videos.is_empty() && yt_videos.is_empty() {
@@ -268,7 +278,15 @@ impl YouTubeMusicService {
             }
         };
 
-        let videos = merge_and_dedup_videos(&songs, ytm_videos, yt_videos);
+        let mut videos = merge_and_dedup_videos(&songs, ytm_videos, yt_videos);
+
+        if !explicit_ids.is_empty() {
+            for t in songs.iter_mut().chain(videos.iter_mut()) {
+                if explicit_ids.contains(&t.id) {
+                    t.is_explicit = true;
+                }
+            }
+        }
 
         let mut albums: Vec<AlbumItem> = albums_res
             .map(|r| r.items.items.into_iter().map(map_album).collect())
@@ -295,6 +313,39 @@ impl YouTubeMusicService {
             albums,
             artists,
         })
+    }
+
+    async fn fetch_ytm_explicit_ids(&self, query: &str) -> std::collections::HashSet<String> {
+        let body = json!({
+            "query": query,
+            "params": "EgWKAQIIAWoQEAMQBBAJEAoQBRAREBAQFQ%3D%3D",
+            "context": {
+                "client": {
+                    "clientName": "WEB_REMIX",
+                    "clientVersion": "1.20250101.01.00",
+                    "hl": "en",
+                }
+            }
+        });
+        let Ok(resp) = self
+            .http
+            .post("https://music.youtube.com/youtubei/v1/search?prettyPrint=false")
+            .timeout(Duration::from_secs(3))
+            .header(reqwest::header::USER_AGENT, "Mozilla/5.0")
+            .header("Origin", "https://music.youtube.com")
+            .json(&body)
+            .send()
+            .await
+        else {
+            return std::collections::HashSet::new();
+        };
+        if !resp.status().is_success() {
+            return std::collections::HashSet::new();
+        }
+        let Ok(val) = resp.json::<serde_json::Value>().await else {
+            return std::collections::HashSet::new();
+        };
+        extract_explicit_video_ids(&val)
     }
 
     pub async fn fetch_collection_tracks(
@@ -546,31 +597,300 @@ impl YouTubeMusicService {
         Ok((!body.is_empty()).then(|| body.to_string()))
     }
 
+    /// Search YouTube Music for an instrumental / karaoke / off-vocal version matching the track.
+    pub async fn search_instrumental(
+        &self,
+        title: &str,
+        artist: &str,
+        target_duration_secs: u32,
+        max_diff_secs: u32,
+    ) -> (Option<Track>, Vec<Track>) {
+        let q = self.client.query();
+        let base_title = title.trim();
+        let base_artist = artist
+            .split(&[',', '&', '/'][..])
+            .next()
+            .unwrap_or(artist)
+            .trim();
+        let queries = [
+            format!("{base_title} {base_artist} instrumental"),
+            format!("{base_title} {base_artist} karaoke"),
+            format!("{base_title} {base_artist} off vocal"),
+        ];
+
+        let mut seen = std::collections::HashSet::new();
+        let mut all_candidates = Vec::new();
+        for query in queries {
+            if query.trim().is_empty() {
+                continue;
+            }
+            if let Ok(res) = q.music_search_tracks(&query).await {
+                for item in res.items.items {
+                    let t = map_track(item);
+                    if seen.insert(t.id.clone()) {
+                        all_candidates.push(t);
+                    }
+                }
+            }
+            if all_candidates.len() >= 12 {
+                break;
+            }
+        }
+
+        let strip_parens = |s: &str| -> String {
+            let mut out = String::with_capacity(s.len());
+            let mut depth = 0i32;
+            for ch in s.chars() {
+                match ch {
+                    '(' | '[' => depth += 1,
+                    ')' | ']' => depth = (depth - 1).max(0),
+                    _ if depth == 0 => out.push(ch),
+                    _ => {}
+                }
+            }
+            out
+        };
+        let tokenize = |s: &str| -> Vec<String> {
+            const STOPWORDS: &[&str] = &[
+                "the", "a", "an", "of", "and", "to", "in", "on", "feat", "ft", "official",
+                "audio", "video", "lyric", "lyrics", "music", "hd", "hq", "remastered",
+            ];
+            strip_parens(s)
+                .to_ascii_lowercase()
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|w| w.len() >= 2 && !STOPWORDS.contains(w))
+                .map(|w| w.to_string())
+                .collect()
+        };
+
+        let clean_title = strip_parens(base_title)
+            .to_ascii_lowercase()
+            .trim()
+            .to_string();
+        let title_tokens = tokenize(base_title);
+        let artist_lower = base_artist.to_ascii_lowercase();
+        let mut best: Option<(i32, Track)> = None;
+        let mut scored_candidates = Vec::new();
+
+        for cand in all_candidates {
+            let cand_title_lower = cand.title.to_ascii_lowercase();
+            let cand_artist_lower = cand.artist.to_ascii_lowercase();
+            let has_inst_keyword = cand_title_lower.contains("instrumental")
+                || cand_title_lower.contains("karaoke")
+                || cand_title_lower.contains("off vocal")
+                || cand_title_lower.contains("backing track")
+                || cand_title_lower.contains("no vocal");
+            if !has_inst_keyword {
+                continue;
+            }
+
+            // Strictly require title match so YTM instrumental never plays a random unrelated song.
+            let full_phrase_match = clean_title.len() >= 3 && cand_title_lower.contains(&clean_title);
+            let token_match_count = title_tokens
+                .iter()
+                .filter(|tok| cand_title_lower.contains(tok.as_str()))
+                .count();
+            let ratio_match = !title_tokens.is_empty()
+                && (token_match_count * 10 >= title_tokens.len() * 6);
+            if !full_phrase_match && !ratio_match {
+                continue;
+            }
+
+            let dur_diff = if target_duration_secs > 0 && cand.duration_secs > 0 {
+                cand.duration_secs.abs_diff(target_duration_secs)
+            } else {
+                0
+            };
+
+            let mut score = 50i32;
+            if full_phrase_match {
+                score += 25;
+            } else {
+                score += 15;
+            }
+            if !artist_lower.is_empty()
+                && (cand_artist_lower.contains(&artist_lower)
+                    || cand_title_lower.contains(&artist_lower))
+            {
+                score += 25;
+            }
+            if target_duration_secs > 0 && cand.duration_secs > 0 {
+                if dur_diff <= max_diff_secs {
+                    score += 30 - (dur_diff as i32 * 2);
+                } else {
+                    score -= 40;
+                }
+            }
+
+            scored_candidates.push((score, cand.clone()));
+
+            let within_diff =
+                target_duration_secs == 0 || cand.duration_secs == 0 || dur_diff <= max_diff_secs;
+            if within_diff && score >= 70 {
+                match &best {
+                    Some((best_score, _)) if score <= *best_score => {}
+                    _ => best = Some((score, cand)),
+                }
+            }
+        }
+
+        scored_candidates.sort_by(|a, b| b.0.cmp(&a.0));
+        let top_candidates: Vec<Track> = scored_candidates
+            .into_iter()
+            .take(5)
+            .map(|(_, t)| t)
+            .collect();
+        (best.map(|(_, t)| t), top_candidates)
+    }
+
+    /// Fast autocomplete suggestions via YouTube suggest endpoint.
+    pub async fn search_suggestions(&self, query: &str) -> Vec<String> {
+        let q = sanitize_search_query(query);
+        if q.chars().count() < 2 {
+            return Vec::new();
+        }
+        let encoded = url_encode_query(&q);
+        let url = format!(
+            "https://suggestqueries-clients6.youtube.com/complete/search?client=youtube&ds=yt&q={encoded}"
+        );
+        let Ok(resp) = self
+            .http
+            .get(&url)
+            .timeout(Duration::from_millis(2500))
+            .send()
+            .await
+        else {
+            return Vec::new();
+        };
+        if !resp.status().is_success() {
+            return Vec::new();
+        }
+        let Ok(text) = resp.text().await else {
+            return Vec::new();
+        };
+        // Endpoint may return JSONP (`window.google.ac.h([...])`) or raw JSON array
+        let json_str = text
+            .find('[')
+            .and_then(|start| text.rfind(']').map(|end| &text[start..=end]))
+            .unwrap_or(&text);
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str) else {
+            return Vec::new();
+        };
+        let Some(arr) = val.get(1).and_then(|v| v.as_array()) else {
+            return Vec::new();
+        };
+        arr.iter()
+            .filter_map(|item| {
+                item.get(0)
+                    .and_then(|s| s.as_str())
+                    .or_else(|| item.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+            .take(8)
+            .collect()
+    }
+
     /// Resolve a fresh audio stream URL on demand since YouTube signed URLs expire.
     pub async fn resolve_audio_stream(&self, video_id: &str) -> Result<ResolvedStream, YtmError> {
+        self.resolve_audio_stream_with_quality(video_id, AudioQuality::Auto)
+            .await
+    }
+
+    /// Resolve an audio stream for a track, automatically falling back to an unrestricted
+    /// matching alternative video ID (same song/duration) when the primary video ID is
+    /// PO-token/DRM-gated (e.g., returns HTTP 403 on range probes across all clients).
+    pub async fn resolve_audio_stream_for_track(
+        &self,
+        track: &Track,
+        quality: AudioQuality,
+    ) -> Result<ResolvedStream, YtmError> {
+        match self.resolve_audio_stream_with_quality(&track.id, quality).await {
+            Ok(stream) => return Ok(stream),
+            Err(YtmError::NoAudioStream(_)) if !track.title.trim().is_empty() => {}
+            Err(err) => return Err(err),
+        }
+
+        let query = format!("{} {}", track.title.trim(), track.artist.trim())
+            .trim()
+            .to_string();
+        if query.is_empty() {
+            return Err(YtmError::NoAudioStream(track.id.clone()));
+        }
+
+        tracing::info!(
+            "primary stream unavailable for {} ({}); searching unrestricted fallback: {}",
+            track.id,
+            track.title,
+            query
+        );
+
+        let Ok(res) = self.search(&query, true).await else {
+            return Err(YtmError::NoAudioStream(track.id.clone()));
+        };
+
+        let mut pool = Vec::with_capacity(res.songs.len() + res.videos.len());
+        pool.extend(res.songs);
+        pool.extend(res.videos);
+        let ranked = rank_fallback_candidates(track, &pool);
+
+        for cand in ranked.into_iter().take(3) {
+            if let Ok(stream) = self.resolve_audio_stream_with_quality(&cand.id, quality).await {
+                tracing::info!(
+                    "resolved fallback stream {} -> {} ({})",
+                    track.id,
+                    cand.id,
+                    cand.title
+                );
+                return Ok(stream);
+            }
+        }
+
+        Err(YtmError::NoAudioStream(track.id.clone()))
+    }
+
+    pub async fn resolve_audio_stream_with_quality(
+        &self,
+        video_id: &str,
+        quality: AudioQuality,
+    ) -> Result<ResolvedStream, YtmError> {
         if !is_safe_video_id(video_id) {
             return Err(YtmError::Fallback("invalid video id".to_string()));
         }
-        tracing::info!("resolving audio stream for video {video_id}");
+        tracing::info!("resolving audio stream for video {video_id} (quality={quality:?})");
 
-        if let Some(stream) = self.resolve_visionos_stream(video_id).await {
+        if let Some(stream) = self.resolve_visionos_stream(video_id, quality).await {
             return Ok(stream);
         }
 
-        if let Some(stream) = self.resolve_via_rustypipe_clients(video_id).await {
+        if let Some(stream) = self.resolve_android_vr_stream(video_id, quality).await {
             return Ok(stream);
         }
 
-        // Android fallback: clear cached InnerTube session and retry VisionOS once.
+        if let Some(stream) = self
+            .resolve_via_rustypipe_clients(video_id, quality)
+            .await
+        {
+            return Ok(stream);
+        }
+
+        // Android fallback: clear cached InnerTube session and retry VisionOS + Android VR once.
         *self.session.write().await = None;
-        if let Some(stream) = self.resolve_visionos_stream(video_id).await {
+        if let Some(stream) = self.resolve_visionos_stream(video_id, quality).await {
+            return Ok(stream);
+        }
+        if let Some(stream) = self.resolve_android_vr_stream(video_id, quality).await {
             return Ok(stream);
         }
 
         Err(YtmError::NoAudioStream(video_id.to_string()))
     }
 
-    async fn resolve_via_rustypipe_clients(&self, video_id: &str) -> Option<ResolvedStream> {
+    async fn resolve_via_rustypipe_clients(
+        &self,
+        video_id: &str,
+        quality: AudioQuality,
+    ) -> Option<ResolvedStream> {
         let has_botguard = self.client.version_botguard().await.is_some();
         let q = self.client.query();
         let clients: &[ClientType] = if has_botguard {
@@ -584,19 +904,20 @@ impl YouTubeMusicService {
             &[
                 ClientType::Ios,
                 ClientType::Android,
+                ClientType::Tv,
                 ClientType::DesktopMusic,
             ]
         };
 
         for &ctype in clients {
-            if ctype != ClientType::Ios && self.deobf_failed.load(Ordering::Relaxed) {
+            if ctype == ClientType::DesktopMusic && self.deobf_failed.load(Ordering::Relaxed) {
                 continue;
             }
 
             match q.player_from_client(video_id, ctype).await {
                 Ok(player) => {
                     let Some((url, stream_size, format_hint)) =
-                        select_best_audio_url(&player.audio_streams)
+                        select_best_audio_url(&player.audio_streams, quality)
                     else {
                         continue;
                     };
@@ -698,7 +1019,11 @@ impl YouTubeMusicService {
         Some(session)
     }
 
-    async fn resolve_visionos_stream(&self, video_id: &str) -> Option<ResolvedStream> {
+    async fn resolve_visionos_stream(
+        &self,
+        video_id: &str,
+        quality: AudioQuality,
+    ) -> Option<ResolvedStream> {
         const VISIONOS_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
         let session = self.get_or_init_session().await?;
 
@@ -755,8 +1080,9 @@ impl YouTubeMusicService {
                     .or_else(|| r.upload_date.as_deref().and_then(extract_year))
             });
         let formats = parsed.streaming_data?.adaptive_formats;
+        let max_bps = quality.max_bitrate_bps();
 
-        let best = formats
+        let m4a_candidates: Vec<_> = formats
             .iter()
             .filter(|f| {
                 f.url.is_some()
@@ -764,18 +1090,19 @@ impl YouTubeMusicService {
                         .as_deref()
                         .is_some_and(|m| m.starts_with("audio/mp4"))
             })
-            .max_by_key(|f| f.bitrate.unwrap_or(0))
-            .or_else(|| {
-                formats
-                    .iter()
-                    .filter(|f| {
-                        f.url.is_some()
-                            && f.mime_type
-                                .as_deref()
-                                .is_some_and(|m| m.starts_with("audio/"))
-                    })
-                    .max_by_key(|f| f.bitrate.unwrap_or(0))
-            })?;
+            .collect();
+        let any_audio_candidates: Vec<_> = formats
+            .iter()
+            .filter(|f| {
+                f.url.is_some()
+                    && f.mime_type
+                        .as_deref()
+                        .is_some_and(|m| m.starts_with("audio/"))
+            })
+            .collect();
+
+        let best = pick_vision_by_quality(&m4a_candidates, max_bps)
+            .or_else(|| pick_vision_by_quality(&any_audio_candidates, max_bps))?;
 
         let url = best.url.as_ref()?.clone();
         let stream_size = best
@@ -783,10 +1110,7 @@ impl YouTubeMusicService {
             .as_deref()
             .and_then(|s| s.parse::<u64>().ok())
             .filter(|n| *n > 0);
-        let format_hint = best
-            .mime_type
-            .as_deref()
-            .and_then(|m| m.starts_with("audio/mp4").then_some("m4a"));
+        let format_hint = best.mime_type.as_deref().and_then(mime_to_format_hint);
 
         let content_length = self
             .probe_unrestricted_stream(&url, VISIONOS_UA, stream_size)
@@ -807,25 +1131,134 @@ impl YouTubeMusicService {
         })
     }
 
+    async fn resolve_android_vr_stream(
+        &self,
+        video_id: &str,
+        quality: AudioQuality,
+    ) -> Option<ResolvedStream> {
+        const ANDROID_VR_UA: &str = "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+        let session = self.get_or_init_session().await?;
+
+        let body = json!({
+            "videoId": video_id,
+            "contentCheckOk": true,
+            "racyCheckOk": true,
+            "context": {
+                "client": {
+                    "clientName": "ANDROID_VR",
+                    "clientVersion": "1.61.48",
+                    "deviceMake": "Oculus",
+                    "deviceModel": "Quest 3",
+                    "osName": "Android",
+                    "osVersion": "12L",
+                    "androidSdkVersion": 32,
+                    "hl": "en",
+                    "gl": "US",
+                    "visitorData": session.visitor_data,
+                }
+            }
+        });
+
+        let resp = self
+            .http
+            .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+            .header(reqwest::header::USER_AGENT, ANDROID_VR_UA)
+            .header("X-YouTube-Client-Name", "28")
+            .header("X-YouTube-Client-Version", "1.61.48")
+            .header("X-Goog-Visitor-Id", &session.visitor_data)
+            .json(&body)
+            .send()
+            .await
+            .ok()?;
+
+        if !resp.status().is_success() {
+            tracing::warn!(
+                "ANDROID_VR player returned {} for {video_id}",
+                resp.status()
+            );
+            return None;
+        }
+
+        let parsed = resp.json::<VisionPlayerResp>().await.ok()?;
+        let release_year = parsed
+            .microformat
+            .as_ref()
+            .and_then(|m| m.player_microformat_renderer.as_ref())
+            .and_then(|r| {
+                r.publish_date
+                    .as_deref()
+                    .and_then(extract_year)
+                    .or_else(|| r.upload_date.as_deref().and_then(extract_year))
+            });
+        let formats = parsed.streaming_data?.adaptive_formats;
+        let max_bps = quality.max_bitrate_bps();
+
+        let m4a_candidates: Vec<_> = formats
+            .iter()
+            .filter(|f| {
+                f.url.is_some()
+                    && f.mime_type
+                        .as_deref()
+                        .is_some_and(|m| m.starts_with("audio/mp4"))
+            })
+            .collect();
+        let any_audio_candidates: Vec<_> = formats
+            .iter()
+            .filter(|f| {
+                f.url.is_some()
+                    && f.mime_type
+                        .as_deref()
+                        .is_some_and(|m| m.starts_with("audio/"))
+            })
+            .collect();
+
+        let best = pick_vision_by_quality(&m4a_candidates, max_bps)
+            .or_else(|| pick_vision_by_quality(&any_audio_candidates, max_bps))?;
+
+        let url = best.url.as_ref()?.clone();
+        let stream_size = best
+            .content_length
+            .as_deref()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|n| *n > 0);
+        let format_hint = best.mime_type.as_deref().and_then(mime_to_format_hint);
+
+        let content_length = self
+            .probe_unrestricted_stream(&url, ANDROID_VR_UA, stream_size)
+            .await?;
+
+        tracing::info!(
+            "resolved pure-Rust ANDROID_VR stream for {video_id} (itag={:?}, bps={:?}, len={content_length:?})",
+            best.itag,
+            best.bitrate
+        );
+
+        Some(ResolvedStream {
+            url,
+            user_agent: ANDROID_VR_UA.to_string(),
+            content_length,
+            format_hint,
+            release_year,
+        })
+    }
+
     async fn probe_unrestricted_stream(
         &self,
         url: &str,
         user_agent: &str,
         stream_size: Option<u64>,
     ) -> Option<Option<u64>> {
-        let (probe_range, known_total) = match stream_size {
-            Some(sz) if sz > 1_048_576 => {
-                let tail = sz - 1;
-                (format!("bytes={tail}-{tail}"), Some(sz))
-            }
-            _ => ("bytes=0-0".to_string(), stream_size),
+        // Probe an initial byte range (0-0 if size > 1MB else 0-65535) to catch PO-token-gated
+        // URLs early before Symphonia/ChunkedRangeReader hits HTTP 403 mid-stream.
+        let initial_range = match stream_size {
+            Some(sz) if sz > 1_048_576 => "bytes=0-0",
+            _ => "bytes=0-65535",
         };
-
         let resp = self
             .http
             .get(url)
             .header(reqwest::header::USER_AGENT, user_agent)
-            .header(reqwest::header::RANGE, &probe_range)
+            .header(reqwest::header::RANGE, initial_range)
             .send()
             .await
             .ok()?;
@@ -839,10 +1272,9 @@ impl YouTubeMusicService {
             .get(reqwest::header::CONTENT_RANGE)
             .and_then(|v| v.to_str().ok())
             .and_then(parse_content_range_total)
-            .or(known_total);
+            .or(stream_size);
 
-        if probe_range == "bytes=0-0"
-            && let Some(sz) = content_length
+        if let Some(sz) = content_length
             && sz > 1_048_576
         {
             let tail = sz - 1;
@@ -855,6 +1287,10 @@ impl YouTubeMusicService {
                 .await
                 .ok()?;
             if !tail_resp.status().is_success() {
+                tracing::warn!(
+                    "stream rejected tail-byte probe (status={}); falling back to next client",
+                    tail_resp.status()
+                );
                 return None;
             }
         }
@@ -863,19 +1299,125 @@ impl YouTubeMusicService {
     }
 }
 
+pub(crate) fn rank_fallback_candidates(target: &Track, candidates: &[Track]) -> Vec<Track> {
+    let tokenize = |text: &str| -> std::collections::HashSet<String> {
+        text.to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.len() >= 2 && *w != "the")
+            .map(str::to_string)
+            .collect()
+    };
+
+    let target_title_tokens = tokenize(&target.title);
+    let target_artist_tokens = tokenize(&target.artist);
+    let mut seen_ids = std::collections::HashSet::new();
+    seen_ids.insert(target.id.clone());
+
+    let mut scored: Vec<(i64, Track)> = Vec::new();
+    for cand in candidates {
+        if !is_safe_video_id(&cand.id) || !seen_ids.insert(cand.id.clone()) {
+            continue;
+        }
+        let dur_diff = if target.duration_secs > 0 && cand.duration_secs > 0 {
+            (i64::from(target.duration_secs) - i64::from(cand.duration_secs)).abs()
+        } else {
+            0
+        };
+        if target.duration_secs > 0 && cand.duration_secs > 0 && dur_diff > 20 {
+            continue;
+        }
+        let cand_title_tokens = tokenize(&cand.title);
+        let title_overlap = target_title_tokens.intersection(&cand_title_tokens).count() as i64;
+        if title_overlap == 0 {
+            continue;
+        }
+        let cand_artist_tokens = tokenize(&cand.artist);
+        let artist_overlap = target_artist_tokens.intersection(&cand_artist_tokens).count() as i64;
+        let audio_bonus = if !cand.is_video { 2 } else { 0 };
+        let score = title_overlap * 10 + artist_overlap * 6 + audio_bonus - dur_diff;
+        scored.push((score, cand.clone()));
+    }
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    scored.into_iter().map(|(_, t)| t).collect()
+}
+
 pub(crate) fn parse_content_range_total(header: &str) -> Option<u64> {
     let (_, total_part) = header.trim().rsplit_once('/')?;
     total_part.trim().parse::<u64>().ok().filter(|n| *n > 0)
 }
 
+pub(crate) fn mime_to_format_hint(mime: &str) -> Option<&'static str> {
+    let lower = mime.to_ascii_lowercase();
+    if lower.starts_with("audio/mp4") || lower.starts_with("audio/m4a") {
+        Some("m4a")
+    } else if lower.starts_with("audio/webm") {
+        if lower.contains("opus") {
+            Some("webm")
+        } else {
+            Some("webm")
+        }
+    } else if lower.starts_with("audio/ogg") {
+        Some("ogg")
+    } else if lower.starts_with("audio/mpeg") || lower.starts_with("audio/mp3") {
+        Some("mp3")
+    } else {
+        None
+    }
+}
+
+fn pick_vision_by_quality<'a>(
+    candidates: &[&'a VisionFormat],
+    max_bps: Option<u32>,
+) -> Option<&'a VisionFormat> {
+    if let Some(cap) = max_bps {
+        let cap64 = u64::from(cap);
+        candidates
+            .iter()
+            .copied()
+            .filter(|f| f.bitrate.unwrap_or(0) <= cap64)
+            .max_by_key(|f| f.bitrate.unwrap_or(0))
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .copied()
+                    .min_by_key(|f| f.bitrate.unwrap_or(u64::MAX))
+            })
+    } else {
+        candidates
+            .iter()
+            .copied()
+            .max_by_key(|f| f.bitrate.unwrap_or(0))
+    }
+}
+
+fn pick_stream_by_quality<'a>(
+    candidates: &[&'a rustypipe::model::AudioStream],
+    max_bps: Option<u32>,
+) -> Option<&'a rustypipe::model::AudioStream> {
+    if let Some(cap) = max_bps {
+        candidates
+            .iter()
+            .copied()
+            .filter(|s| s.bitrate <= cap)
+            .max_by_key(|s| s.bitrate)
+            .or_else(|| candidates.iter().copied().min_by_key(|s| s.bitrate))
+    } else {
+        candidates.iter().copied().max_by_key(|s| s.bitrate)
+    }
+}
+
 fn select_best_audio_url(
     streams: &[rustypipe::model::AudioStream],
+    quality: AudioQuality,
 ) -> Option<(String, Option<u64>, Option<&'static str>)> {
-    let m4a = streams
+    let max_bps = quality.max_bitrate_bps();
+
+    let m4a_list: Vec<_> = streams
         .iter()
         .filter(|s| s.drm_track_type.is_none() && s.format == AudioFormat::M4a)
-        .max_by_key(|s| s.bitrate);
-    if let Some(stream) = m4a {
+        .collect();
+    if let Some(stream) = pick_stream_by_quality(&m4a_list, max_bps) {
         return Some((
             stream.url.clone(),
             (stream.size > 0).then_some(stream.size),
@@ -883,15 +1425,20 @@ fn select_best_audio_url(
         ));
     }
 
-    let fallback = streams
+    let any_list: Vec<_> = streams
         .iter()
         .filter(|s| s.drm_track_type.is_none())
-        .max_by_key(|s| s.bitrate);
-    fallback.map(|stream| {
+        .collect();
+    pick_stream_by_quality(&any_list, max_bps).map(|stream| {
+        let hint = match stream.format {
+            AudioFormat::M4a => Some("m4a"),
+            AudioFormat::Webm => Some("webm"),
+            _ => None,
+        };
         (
             stream.url.clone(),
             (stream.size > 0).then_some(stream.size),
-            None,
+            hint,
         )
     })
 }
@@ -955,16 +1502,62 @@ fn map_track(item: RpTrack) -> Track {
         duration_secs: item.duration.unwrap_or(0),
         thumbnail_url: best_thumbnail(&item.cover),
         is_video: false,
+        is_explicit: false,
     }
 }
 
 fn map_ytm_video(item: RpTrack) -> Option<Track> {
-    if item.duration.unwrap_or(0) == 0 {
+    if item.id.trim().is_empty() || item.name.trim().is_empty() {
         return None;
     }
     let mut track = map_track(item);
     track.is_video = true;
     Some(track)
+}
+
+pub(crate) fn extract_explicit_video_ids(
+    json: &serde_json::Value,
+) -> std::collections::HashSet<String> {
+    fn walk(val: &serde_json::Value, out: &mut std::collections::HashSet<String>) {
+        match val {
+            serde_json::Value::Object(map) => {
+                if let Some(renderer) = map.get("musicResponsiveListItemRenderer") {
+                    let is_explicit = renderer
+                        .get("badges")
+                        .and_then(|b| b.as_array())
+                        .is_some_and(|badges| {
+                            badges.iter().any(|badge| {
+                                badge
+                                    .pointer("/musicInlineBadgeRenderer/icon/iconType")
+                                    .and_then(|t| t.as_str())
+                                    == Some("MUSIC_EXPLICIT_BADGE")
+                            })
+                        });
+                    if is_explicit
+                        && let Some(vid) = renderer
+                            .pointer("/playlistItemData/videoId")
+                            .and_then(|v| v.as_str())
+                        && !vid.is_empty()
+                    {
+                        out.insert(vid.to_string());
+                    }
+                }
+                for v in map.values() {
+                    walk(v, out);
+                }
+            }
+            serde_json::Value::Array(arr) => {
+                for v in arr {
+                    walk(v, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut out = std::collections::HashSet::new();
+    walk(json, &mut out);
+    out
 }
 
 pub(crate) fn is_playable_yt_video(
@@ -1005,6 +1598,7 @@ fn map_yt_video(item: RpVideo, fallback_channel: Option<(&str, &str)>) -> Option
         duration_secs: item.duration.unwrap_or(0),
         thumbnail_url: best_thumbnail(&item.thumbnail),
         is_video: true,
+        is_explicit: false,
     })
 }
 
@@ -1192,9 +1786,11 @@ pub(crate) fn extract_signature_timestamp(base_js: &str) -> Option<u64> {
 mod tests {
     use super::{
         MAX_SEARCH_QUERY_CHARS, MAX_YT_VIDEO_DURATION_SECS, MIN_YT_VIDEO_DURATION_SECS,
-        extract_player_id, extract_signature_timestamp, extract_year, is_playable_yt_video,
-        is_safe_video_id, map_yt_video, merge_and_dedup_artists, merge_and_dedup_videos,
-        parse_content_range_total, sanitize_search_query, upgrade_artwork_url,
+        VisionFormat, extract_explicit_video_ids, extract_player_id, extract_signature_timestamp,
+        extract_year, is_playable_yt_video, is_safe_video_id, map_yt_video, map_ytm_video,
+        merge_and_dedup_artists, merge_and_dedup_videos, parse_content_range_total,
+        pick_vision_by_quality, rank_fallback_candidates, sanitize_search_query,
+        upgrade_artwork_url,
     };
     use crate::models::{ArtistItem, Track};
     use rustypipe::model::VideoItem as RpVideo;
@@ -1281,6 +1877,7 @@ mod tests {
             duration_secs: 180,
             thumbnail_url: None,
             is_video,
+            is_explicit: false,
         };
         let songs = vec![mk("s1", "Official Song", false)];
         let ytm_videos = vec![
@@ -1380,5 +1977,104 @@ mod tests {
         assert_eq!(ids, vec!["UC1", "UC_INDIE"]);
         assert_eq!(merged[0].name, "Official Artist");
         assert_eq!(merged[1].name, "Bedroom Producer");
+    }
+
+    #[test]
+    fn pick_vision_by_quality_falls_back_to_lowest_when_all_exceed_cap() {
+        let f_hi = VisionFormat {
+            itag: Some(140),
+            url: Some("https://example.com/140".to_string()),
+            mime_type: Some("audio/mp4; codecs=\"mp4a.40.2\"".to_string()),
+            bitrate: Some(130_000),
+            content_length: Some("1024".to_string()),
+        };
+        let f_mid = VisionFormat {
+            itag: Some(251),
+            url: Some("https://example.com/251".to_string()),
+            mime_type: Some("audio/webm; codecs=\"opus\"".to_string()),
+            bitrate: Some(96_000),
+            content_length: Some("800".to_string()),
+        };
+        let cands = vec![&f_hi, &f_mid];
+        let capped = pick_vision_by_quality(&cands, Some(64_000)).expect("fallback lowest");
+        assert_eq!(capped.itag, Some(251));
+        let uncapped = pick_vision_by_quality(&cands, None).expect("pick highest");
+        assert_eq!(uncapped.itag, Some(140));
+        assert_eq!(parse_content_range_total("bytes 0-0/123456"), Some(123456));
+    }
+
+    #[test]
+    fn rank_fallback_candidates_skips_same_id_and_ranks_closest_match() {
+        let mk = |id: &str, title: &str, artist: &str, dur: u32, is_video: bool| Track {
+            id: id.to_string(),
+            title: title.to_string(),
+            artist: artist.to_string(),
+            artist_id: None,
+            album: None,
+            album_id: None,
+            duration_secs: dur,
+            thumbnail_url: None,
+            year: None,
+            is_video,
+            is_explicit: false,
+        };
+        let target = mk("IpPIK4T068s", "Test Drive", "John Powell", 156, false);
+        let candidates = vec![
+            mk("IpPIK4T068s", "Test Drive", "John Powell", 156, false), // same ID: skip
+            mk("vidLong1234", "Test Drive", "John Powell", 420, true),  // >20s diff: skip
+            mk("vidOther123", "Romantic Flight", "John Powell", 156, false), // no title match: skip
+            mk("vidClose123", "Test Drive (Live)", "John Powell", 160, true),
+            mk("vidExact123", "Test Drive", "John Powell", 157, false),
+        ];
+        let ranked = rank_fallback_candidates(&target, &candidates);
+        let ids: Vec<&str> = ranked.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["vidExact123", "vidClose123"]);
+    }
+
+    #[test]
+    fn extract_explicit_video_ids_finds_music_explicit_badges() {
+        let payload = serde_json::json!({
+            "contents": [
+                {
+                    "musicResponsiveListItemRenderer": {
+                        "playlistItemData": { "videoId": "expVid001" },
+                        "badges": [
+                            { "musicInlineBadgeRenderer": { "icon": { "iconType": "MUSIC_EXPLICIT_BADGE" } } }
+                        ]
+                    }
+                },
+                {
+                    "musicResponsiveListItemRenderer": {
+                        "playlistItemData": { "videoId": "cleanVid002" },
+                        "badges": []
+                    }
+                }
+            ]
+        });
+        let ids = extract_explicit_video_ids(&payload);
+        assert!(ids.contains("expVid001"));
+        assert!(!ids.contains("cleanVid002"));
+    }
+
+    #[test]
+    fn map_ytm_video_keeps_valid_track_when_duration_missing() {
+        let raw = serde_json::json!({
+            "id": "UbAEg8lMQcY",
+            "name": "Explicit Indie Track",
+            "duration": null,
+            "cover": [],
+            "artists": [{ "name": "Indie Artist", "id": null }],
+            "artist_id": null,
+            "album": null,
+            "view_count": null,
+            "track_type": "video",
+            "track_nr": null,
+            "by_va": false
+        });
+        let item: super::RpTrack = serde_json::from_value(raw).expect("deserialize TrackItem");
+        let mapped = map_ytm_video(item).expect("should retain video without duration");
+        assert_eq!(mapped.id, "UbAEg8lMQcY");
+        assert!(mapped.is_video);
+        assert_eq!(mapped.duration_secs, 0);
     }
 }

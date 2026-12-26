@@ -61,6 +61,7 @@ class EchoAppState(
     var playbackSource by mutableStateOf("Home")
     var isPlaying by mutableStateOf(false)
     var positionMs by mutableLongStateOf(if (repository == null) 30_000L else 0L)
+    var durationMs by mutableLongStateOf(0L)
     var isPlayerExpanded by mutableStateOf(false)
     var playerMode by mutableStateOf(PlayerMode.FullAlbum)
     var lastCoverMode by mutableStateOf(PlayerMode.FullAlbum)
@@ -85,10 +86,17 @@ class EchoAppState(
     var activeDownloadProgress by mutableStateOf<Map<String, Float>>(emptyMap())
         private set
     var downloadsOrderIds by mutableStateOf<List<String>>(emptyList())
+    var playlistOrderIdsById by mutableStateOf<Map<String, List<String>>>(emptyMap())
         private set
     var keepScreenAwake by mutableStateOf(false)
     var sleepTimerOption by mutableStateOf(SleepTimerOption.Off)
     var sleepTimerRemainingMs by mutableLongStateOf(0L)
+    var rotateMiniPlayerArt by mutableStateOf(true)
+    var syncVolumeWithDevice by mutableStateOf(true)
+    var profileDisplayName by mutableStateOf("Echo Listener")
+    var profileAvatarUri by mutableStateOf<String?>(null)
+    var profileEmoji by mutableStateOf<String?>(null)
+    var profileAvatarColorIndex by mutableStateOf(0)
     val upNextQueue = mutableStateListOf<QueueEntry>()
 
     init {
@@ -144,9 +152,11 @@ class EchoAppState(
         repeatMode = snapshot.repeatMode
         isRepeat = snapshot.repeatMode != RepeatMode.OFF
         autoPlayEnabled = snapshot.radioEnabled
-        volume = if (snapshot.muted) 0f else snapshot.volume
-        if (snapshot.volume > 0.001f) {
-            lastNonZeroVolume = snapshot.volume
+        if (!syncVolumeWithDevice) {
+            volume = if (snapshot.muted) 0f else snapshot.volume
+            if (snapshot.volume > 0.001f) {
+                lastNonZeroVolume = snapshot.volume
+            }
         }
         karaokeActive = snapshot.karaokeSettings.enabled
         karaokeVocalLevel = snapshot.karaokeSettings.vocalReduction
@@ -177,7 +187,13 @@ class EchoAppState(
         if (curAlbum != null && curAlbum.id.startsWith("local-pl-")) {
             val matching = snapshot.customPlaylists.firstOrNull { it.id == curAlbum.id }
             if (matching != null) {
-                openAlbum = matching.toUiAlbum(savedSet)
+                val mapped = matching.toUiAlbum(savedSet)
+                val orderIds = playlistOrderIdsById[curAlbum.id].orEmpty()
+                openAlbum = if (orderIds.isNotEmpty()) {
+                    mapped.copy(tracks = applyDownloadsOrder(mapped.tracks, orderIds))
+                } else {
+                    mapped
+                }
             }
         } else if (curAlbum != null && curAlbum.id == DOWNLOADS_ALBUM_ID) {
             openAlbum = buildDownloadsAlbum(downloadedTracks)
@@ -198,6 +214,12 @@ class EchoAppState(
             }
             currentTrack = uiTrack
             positionMs = progress.positionMs.coerceAtLeast(0L)
+            durationMs = when {
+                progress.durationMs > 1_500L -> progress.durationMs
+                snapshot.durationMs > 1_500uL -> snapshot.durationMs.toLong()
+                uiTrack.durationSecs > 1 -> uiTrack.durationSecs.toLong() * 1000L
+                else -> 0L
+            }
 
             val afterIdx = if (backendCurrentIndex >= 0) backendCurrentIndex + 1 else 0
             val upcoming = if (afterIdx in snapshot.queueTracks.indices) {
@@ -322,6 +344,33 @@ class EchoAppState(
         }
     }
 
+    fun setInitialPlaylistOrder(playlistId: String, orderIds: List<String>) {
+        playlistOrderIdsById = playlistOrderIdsById + (playlistId to orderIds)
+        val cur = openAlbum
+        if (cur != null && cur.id == playlistId && orderIds.isNotEmpty()) {
+            openAlbum = cur.copy(tracks = applyDownloadsOrder(cur.tracks, orderIds))
+        }
+    }
+
+    fun moveOpenPlaylistTrack(
+        fromIdx: Int,
+        toIdx: Int,
+        onPersist: (List<String>) -> Unit,
+    ) {
+        val cur = openAlbum ?: return
+        if (!cur.id.startsWith("local-pl-")) return
+        val orderIds = playlistOrderIdsById[cur.id].orEmpty()
+        val ordered = applyDownloadsOrder(cur.tracks, orderIds)
+        val mutable = ordered.toMutableList()
+        if (fromIdx !in mutable.indices || toIdx !in mutable.indices || fromIdx == toIdx) return
+        val moved = mutable.removeAt(fromIdx)
+        mutable.add(toIdx, moved)
+        val newIds = mutable.map { it.id }
+        playlistOrderIdsById = playlistOrderIdsById + (cur.id to newIds)
+        openAlbum = cur.copy(tracks = mutable)
+        onPersist(newIds)
+    }
+
     fun resetDownloadsOrder(onClear: () -> Unit) {
         downloadsOrderIds = emptyList()
         onClear()
@@ -428,8 +477,12 @@ class EchoAppState(
         }
     }
 
-    fun createPlaylist(name: String) {
-        repository?.createCustomPlaylist(name)
+    fun createPlaylist(name: String, initialTrack: Track? = null) {
+        if (initialTrack != null && isValidYtmVideoId(initialTrack.id)) {
+            repository?.createCustomPlaylistWithTrack(name, initialTrack.toRustTrack())
+        } else {
+            repository?.createCustomPlaylist(name)
+        }
     }
 
     fun renamePlaylist(playlistId: String, newName: String) {
@@ -447,6 +500,10 @@ class EchoAppState(
         if (isValidYtmVideoId(track.id)) {
             repository?.addTrackToPlaylist(playlistId, track.toRustTrack())
         }
+    }
+
+    fun removeTrackFromPlaylist(playlistId: String, trackId: String) {
+        repository?.removeTrackFromPlaylist(playlistId, trackId)
     }
 
     fun playTrack(track: Track, expand: Boolean = false, source: String? = null) {
@@ -504,7 +561,8 @@ class EchoAppState(
     }
 
     fun seekToFraction(fraction: Float) {
-        val durMs = (currentTrack?.durationSecs ?: 210) * 1000L
+        val trackDur = (currentTrack?.durationSecs ?: 210).toLong() * 1000L
+        val durMs = if (durationMs > 1_500L) durationMs else trackDur.coerceAtLeast(1_000L)
         val targetMs = (durMs * fraction.coerceIn(0f, 1f)).toLong()
         seekToMs(targetMs)
     }
@@ -560,6 +618,13 @@ class EchoAppState(
             .forEach { repo.downloadTrack(it.toRustTrack()) }
     }
 
+    fun removeDownloadedTracks(tracks: List<Track>): Int {
+        val repo = repository ?: return 0
+        val targets = tracks.filter { it.id in downloadedTrackIds }.distinctBy { it.id }
+        targets.forEach { repo.removeDownloadedTrack(it.id) }
+        return targets.size
+    }
+
     fun setSleepTimer(option: SleepTimerOption) {
         sleepTimerOption = option
         val dur = option.durationMs
@@ -591,16 +656,31 @@ class EchoAppState(
         isPlaying = false
     }
 
-    fun setVolumeLevel(level: Float) {
+    fun setVolumeLevel(level: Float, updateRust: Boolean = true) {
         val coerced = level.coerceIn(0f, 1f)
         volume = coerced
         if (coerced > 0.001f) {
             lastNonZeroVolume = coerced
         }
-        repository?.setVolume(coerced)
+        if (updateRust) {
+            if (syncVolumeWithDevice) {
+                // Keep Rust gain at 1.0 when synced to STREAM_MUSIC to prevent double attenuation.
+                repository?.setVolume(if (coerced <= 0.001f) 0f else 1f)
+            } else {
+                repository?.setVolume(coerced)
+            }
+        }
     }
 
     fun toggleMute() {
+        if (syncVolumeWithDevice) {
+            if (volume > 0.001f) {
+                setVolumeLevel(0f)
+            } else {
+                setVolumeLevel(lastNonZeroVolume.coerceAtLeast(0.5f))
+            }
+            return
+        }
         val repo = repository
         if (repo != null) {
             repo.toggleMute()

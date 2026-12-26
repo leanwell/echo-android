@@ -8,7 +8,9 @@ import android.content.IntentFilter
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.os.Build
 import android.os.PowerManager
+import android.view.KeyEvent
 import androidx.annotation.OptIn
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaSession
@@ -18,9 +20,12 @@ import com.leanwell.echo.MainActivity
 import com.leanwell.echo.data.EchoCoreRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import uniffi.echo_core.AudioFocusMode
 
 @OptIn(UnstableApi::class)
 class EchoPlaybackService : MediaSessionService() {
@@ -35,21 +40,35 @@ class EchoPlaybackService : MediaSessionService() {
 
     private var hasAudioFocus = false
     private var resumeOnFocusGain = false
+    private var suppressFocusReacquire = false
+    private var lastFocusMode: AudioFocusMode = AudioFocusMode.PAUSE
     private var noisyReceiverRegistered = false
+
+    // Multi-tap headset button disambiguation (1x = play/pause, 2x = next, 3x = prev)
+    private var headsetClickCount = 0
+    private var headsetClickJob: Job? = null
 
     private val noisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
                 resumeOnFocusGain = false
+                suppressFocusReacquire = true
                 repository.pause()
             }
         }
     }
 
     private val focusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+        val mode = repository.state.value.audioFocusMode
+        if (mode == AudioFocusMode.IGNORE) {
+            repository.setFocusDuckGain(1.0f)
+            return@OnAudioFocusChangeListener
+        }
+
         when (focusChange) {
             AudioManager.AUDIOFOCUS_GAIN -> {
                 hasAudioFocus = true
+                suppressFocusReacquire = false
                 repository.setFocusDuckGain(1.0f)
                 if (resumeOnFocusGain) {
                     resumeOnFocusGain = false
@@ -57,21 +76,38 @@ class EchoPlaybackService : MediaSessionService() {
                 }
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
-                repository.setFocusDuckGain(0.25f)
+                repository.setFocusDuckGain(
+                    com.leanwell.echo.data.EchoUiPrefs.getDuckIntensity(this@EchoPlaybackService),
+                )
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
-                val wasPlaying = repository.state.value.isPlaying
-                resumeOnFocusGain = wasPlaying
-                if (wasPlaying) {
-                    repository.pause()
+                if (mode == AudioFocusMode.DUCK) {
+                    repository.setFocusDuckGain(
+                        com.leanwell.echo.data.EchoUiPrefs.getDuckIntensity(this@EchoPlaybackService),
+                    )
+                } else {
+                    val wasActive = repository.state.value.isPlaying || repository.state.value.isBuffering
+                    resumeOnFocusGain = wasActive
+                    suppressFocusReacquire = true
+                    if (wasActive) {
+                        repository.pause()
+                    }
                 }
             }
             AudioManager.AUDIOFOCUS_LOSS -> {
-                hasAudioFocus = false
-                resumeOnFocusGain = false
-                repository.setFocusDuckGain(1.0f)
-                repository.pause()
-                abandonAudioFocus()
+                if (mode == AudioFocusMode.DUCK) {
+                    hasAudioFocus = false
+                    repository.setFocusDuckGain(
+                        com.leanwell.echo.data.EchoUiPrefs.getDuckIntensity(this@EchoPlaybackService),
+                    )
+                } else {
+                    hasAudioFocus = false
+                    resumeOnFocusGain = false
+                    suppressFocusReacquire = true
+                    repository.setFocusDuckGain(1.0f)
+                    repository.pause()
+                    abandonAudioFocus()
+                }
             }
         }
     }
@@ -89,6 +125,93 @@ class EchoPlaybackService : MediaSessionService() {
             .build()
     }
 
+    private val sessionCallback = object : MediaSession.Callback {
+        override fun onMediaButtonEvent(
+            session: MediaSession,
+            controllerInfo: MediaSession.ControllerInfo,
+            intent: Intent,
+        ): Boolean {
+            val keyEvent: KeyEvent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT)
+            }
+            if (keyEvent == null || keyEvent.action != KeyEvent.ACTION_DOWN) {
+                return super.onMediaButtonEvent(session, controllerInfo, intent)
+            }
+            return when (keyEvent.keyCode) {
+                KeyEvent.KEYCODE_HEADSETHOOK -> {
+                    headsetClickCount += 1
+                    headsetClickJob?.cancel()
+                    headsetClickJob = serviceScope.launch {
+                        delay(420L)
+                        when (headsetClickCount) {
+                            1 -> handlePlayPauseToggle()
+                            2 -> if (requestAudioFocusForUserAction()) repository.nextTrack()
+                            else -> if (requestAudioFocusForUserAction()) repository.prevTrack()
+                        }
+                        headsetClickCount = 0
+                    }
+                    true
+                }
+                KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
+                    handlePlayPauseToggle()
+                    true
+                }
+                KeyEvent.KEYCODE_MEDIA_PLAY -> {
+                    if (requestAudioFocusForUserAction()) {
+                        val snap = repository.state.value
+                        if (snap.currentTrack == null) {
+                            val fallback = snap.downloadedTracks.firstOrNull() ?: snap.homePicks.firstOrNull()
+                            if (fallback != null) repository.playTrackWithRadio(fallback)
+                        } else {
+                            repository.resume()
+                        }
+                    }
+                    true
+                }
+                KeyEvent.KEYCODE_MEDIA_PAUSE -> {
+                    suppressFocusReacquire = true
+                    resumeOnFocusGain = false
+                    repository.pause()
+                    true
+                }
+                KeyEvent.KEYCODE_MEDIA_STOP -> {
+                    suppressFocusReacquire = true
+                    resumeOnFocusGain = false
+                    repository.stop()
+                    true
+                }
+                KeyEvent.KEYCODE_MEDIA_NEXT -> {
+                    if (requestAudioFocusForUserAction()) repository.nextTrack()
+                    true
+                }
+                KeyEvent.KEYCODE_MEDIA_PREVIOUS -> {
+                    if (requestAudioFocusForUserAction()) repository.prevTrack()
+                    true
+                }
+                else -> super.onMediaButtonEvent(session, controllerInfo, intent)
+            }
+        }
+    }
+
+    private fun handlePlayPauseToggle() {
+        val snap = repository.state.value
+        if (snap.isPlaying || snap.isBuffering) {
+            suppressFocusReacquire = true
+            resumeOnFocusGain = false
+            repository.pause()
+        } else if (requestAudioFocusForUserAction()) {
+            if (snap.currentTrack == null) {
+                val fallback = snap.downloadedTracks.firstOrNull() ?: snap.homePicks.firstOrNull()
+                if (fallback != null) repository.playTrackWithRadio(fallback)
+            } else {
+                repository.resume()
+            }
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         repository = (application as EchoApplication).container.repository
@@ -104,7 +227,7 @@ class EchoPlaybackService : MediaSessionService() {
         val echoPlayer = EchoSimpleBasePlayer(
             context = applicationContext,
             repository = repository,
-            onPlayRequested = { requestAudioFocus() },
+            onPlayRequested = { requestAudioFocusForUserAction() },
         )
         player = echoPlayer
 
@@ -120,6 +243,7 @@ class EchoPlaybackService : MediaSessionService() {
 
         mediaSession = MediaSession.Builder(this, echoPlayer)
             .setSessionActivity(sessionActivityPendingIntent)
+            .setCallback(sessionCallback)
             .build()
 
         registerReceiver(
@@ -132,9 +256,27 @@ class EchoPlaybackService : MediaSessionService() {
             repository.state.collect { snap ->
                 val active = snap.isPlaying || snap.isBuffering
                 updateWakeLock(active)
-                if (snap.isPlaying && !hasAudioFocus) {
+
+                if (snap.audioFocusMode != lastFocusMode) {
+                    lastFocusMode = snap.audioFocusMode
+                    if (snap.audioFocusMode == AudioFocusMode.IGNORE) {
+                        abandonAudioFocus()
+                        repository.setFocusDuckGain(1.0f)
+                        suppressFocusReacquire = false
+                    }
+                }
+
+                if (!active) {
+                    // Once playback stops/pauses cleanly, clear suppression so a future user play works.
+                    suppressFocusReacquire = false
+                } else if (snap.audioFocusMode != AudioFocusMode.IGNORE && !hasAudioFocus && !suppressFocusReacquire) {
                     if (!requestAudioFocus()) {
-                        repository.pause()
+                        if (snap.audioFocusMode == AudioFocusMode.PAUSE) {
+                            suppressFocusReacquire = true
+                            repository.pause()
+                        } else {
+                            repository.setFocusDuckGain(0.25f)
+                        }
                     }
                 }
             }
@@ -154,6 +296,7 @@ class EchoPlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        headsetClickJob?.cancel()
         updateWakeLock(false)
         if (noisyReceiverRegistered) {
             unregisterReceiver(noisyReceiver)
@@ -169,12 +312,25 @@ class EchoPlaybackService : MediaSessionService() {
         super.onDestroy()
     }
 
+    private fun requestAudioFocusForUserAction(): Boolean {
+        suppressFocusReacquire = false
+        return requestAudioFocus()
+    }
+
     private fun requestAudioFocus(): Boolean {
+        val mode = repository.state.value.audioFocusMode
+        if (mode == AudioFocusMode.IGNORE) {
+            repository.setFocusDuckGain(1.0f)
+            return true
+        }
         if (hasAudioFocus) return true
         val res = audioManager.requestAudioFocus(focusRequest)
         hasAudioFocus = res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
         if (hasAudioFocus) {
             repository.setFocusDuckGain(1.0f)
+        } else if (mode == AudioFocusMode.DUCK) {
+            repository.setFocusDuckGain(0.25f)
+            return true
         }
         return hasAudioFocus
     }

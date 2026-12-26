@@ -25,6 +25,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -33,6 +35,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -77,11 +80,22 @@ fun ArtistDetailScreen(
     onSimilarArtistClick: (ArtistSummary) -> Unit,
     onAddAllToQueue: () -> Unit = {},
     onPlayAllNext: () -> Unit = {},
+    isArtistSaved: Boolean = false,
+    onToggleSaveArtist: (() -> Unit)? = null,
+    onBottomSheetVisibilityChange: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val detailState = rememberLiquidState()
     val haptics = LocalHapticFeedback.current
+    val scrollState = rememberScrollState()
     var showPlayQueueModal by remember { mutableStateOf(false) }
+
+    LaunchedEffect(showPlayQueueModal) {
+        onBottomSheetVisibilityChange(showPlayQueueModal)
+    }
+    DisposableEffect(Unit) {
+        onDispose { onBottomSheetVisibilityChange(false) }
+    }
     val dominantColor = rememberDominantArtworkColor(
         url = artist?.thumbnailUrl,
         fallback = androidx.compose.ui.graphics.Color(0xFF14131A),
@@ -100,7 +114,10 @@ fun ArtistDetailScreen(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(480.dp),
+                    .height(480.dp)
+                    .graphicsLayer {
+                        translationY = -scrollState.value.toFloat()
+                    },
             ) {
                 EchoArtwork(
                     url = artist?.thumbnailUrl,
@@ -128,7 +145,7 @@ fun ArtistDetailScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .verticalScroll(rememberScrollState()),
+                .verticalScroll(scrollState),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             Spacer(modifier = Modifier.height(340.dp))
@@ -211,6 +228,31 @@ fun ArtistDetailScreen(
                         color = EchoColors.DarkPlayText,
                     )
                 }
+
+                if (onToggleSaveArtist != null) {
+                    Spacer(modifier = Modifier.width(16.dp))
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .echoLiquid(
+                                state = detailState,
+                                target = GlassTarget.ButtonBg,
+                                shape = CircleShape,
+                                enabled = shadersEnabled,
+                            )
+                            .echoPressScale(0.90f, onClick = onToggleSaveArtist),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            painter = painterResource(
+                                if (isArtistSaved) R.drawable.ic_star_filled else R.drawable.ic_star_outline,
+                            ),
+                            contentDescription = if (isArtistSaved) "Saved artist" else "Save artist",
+                            tint = if (isArtistSaved) androidx.compose.ui.graphics.Color(0xFFFB2C48) else EchoColors.White,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
             }
 
             if (isLoading && (artist == null || artist.tracks.isEmpty())) {
@@ -262,12 +304,21 @@ fun ArtistDetailScreen(
                             )
                             Spacer(modifier = Modifier.width(10.dp))
                             Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = track.title,
-                                    style = EchoTextStyles.TracklistRow,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                ) {
+                                    Text(
+                                        text = track.title,
+                                        style = EchoTextStyles.TracklistRow,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false),
+                                    )
+                                    if (track.isExplicit) {
+                                        com.leanwell.echo.ui.components.ExplicitBadgeIcon(sizeDp = 14)
+                                    }
+                                }
                                 track.album?.let { alb ->
                                     Text(
                                         text = alb,

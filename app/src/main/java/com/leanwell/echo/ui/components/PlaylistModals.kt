@@ -21,7 +21,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -32,11 +31,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -47,11 +47,13 @@ import com.leanwell.echo.ui.glass.echoLiquid
 import com.leanwell.echo.ui.motion.echoPressScale
 import com.leanwell.echo.ui.theme.EchoColors
 import com.leanwell.echo.ui.theme.EchoTextStyles
+import com.leanwell.echo.ui.theme.InterFontFamily
 import io.github.fletchmckee.liquid.LiquidState
 import uniffi.echo_core.CustomPlaylist
 
 /**
- * Scrim-free Liquid Glass modal to create or rename/delete a custom playlist (`GlassTarget.OtherModal`).
+ * iOS 27 native alert dialog (`ios-alert` + `ios-field` + `data-layout="side"`)
+ * for creating, renaming, or deleting a custom playlist.
  */
 @Composable
 fun CreateEditPlaylistModal(
@@ -65,12 +67,14 @@ fun CreateEditPlaylistModal(
     modifier: Modifier = Modifier,
 ) {
     var name by remember(initialName) { mutableStateOf(initialName) }
-    val maxModalHeight = (LocalConfiguration.current.screenHeightDp - 32).coerceAtLeast(160).dp
-    val shape = RoundedCornerShape(28.dp)
+    var fieldFocused by remember { mutableStateOf(false) }
+    val cardShape = RoundedCornerShape(28.dp)
+    val canConfirm = name.trim().isNotEmpty()
 
     Box(
         modifier = modifier
             .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.56f))
             .imePadding()
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
@@ -82,95 +86,144 @@ fun CreateEditPlaylistModal(
         Column(
             modifier = Modifier
                 .width(304.dp)
-                .heightIn(max = maxModalHeight)
-                .echoLiquid(
-                    state = liquidState,
-                    target = GlassTarget.OtherModal,
-                    shape = shape,
-                    enabled = shadersEnabled,
-                )
-                .border(1.dp, EchoColors.GlassBorder, shape)
+                .clip(cardShape)
+                .background(Color(0xFF252529))
+                .border(0.6.dp, Color.White.copy(alpha = 0.16f), cardShape)
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
                     onClick = {},
                 )
-                .verticalScroll(rememberScrollState())
-                .padding(18.dp),
+                .padding(horizontal = 20.dp, vertical = 20.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             Text(
-                text = if (isEditing) "Edit Playlist" else "New Playlist",
-                style = EchoTextStyles.SheetTitle,
+                text = if (isEditing) "Rename Playlist" else "New Playlist",
+                fontFamily = InterFontFamily,
+                fontWeight = FontWeight.Bold,
+                fontSize = 17.sp,
+                color = EchoColors.White,
+                textAlign = TextAlign.Center,
             )
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = if (isEditing) {
+                    "Enter a new name for this playlist."
+                } else {
+                    "Enter a name for your new playlist."
+                },
+                fontFamily = InterFontFamily,
+                fontSize = 13.sp,
+                lineHeight = 18.sp,
+                color = EchoColors.TextSecondary,
+                textAlign = TextAlign.Center,
+            )
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            // iOS 27 filled text field (`.ios-field`)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(44.dp)
                     .clip(RoundedCornerShape(14.dp))
-                    .background(Color(0x24FFFFFF))
+                    .background(Color(0xFF1C1C1E))
+                    .border(
+                        width = if (fieldFocused) 1.dp else 0.6.dp,
+                        color = if (fieldFocused) Color(0xFFFB2C48) else Color.White.copy(alpha = 0.14f),
+                        shape = RoundedCornerShape(14.dp),
+                    )
                     .padding(horizontal = 14.dp),
                 contentAlignment = Alignment.CenterStart,
             ) {
                 if (name.isEmpty()) {
                     Text(
                         text = "Playlist name",
-                        style = EchoTextStyles.PlayerArtist,
-                        color = EchoColors.TextMuted,
+                        fontFamily = InterFontFamily,
+                        fontSize = 15.sp,
+                        color = Color(0xFF8E8E93),
                     )
                 }
                 BasicTextField(
                     value = name,
                     onValueChange = { name = it.take(80) },
                     singleLine = true,
-                    textStyle = EchoTextStyles.PlayerArtist,
-                    cursorBrush = SolidColor(EchoColors.White),
-                    modifier = Modifier.fillMaxWidth(),
+                    textStyle = EchoTextStyles.PlayerArtist.copy(
+                        fontFamily = InterFontFamily,
+                        fontSize = 15.sp,
+                        color = EchoColors.White,
+                    ),
+                    cursorBrush = SolidColor(Color(0xFFFB2C48)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .onFocusChanged { fieldFocused = it.isFocused },
                 )
             }
-            Spacer(modifier = Modifier.height(16.dp))
+
+            Spacer(modifier = Modifier.height(18.dp))
+
+            // iOS 27 side-by-side alert actions (`data-layout="side"`)
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                if (isEditing && onDelete != null) {
-                    Text(
-                        text = "Delete",
-                        style = EchoTextStyles.MiniPlayerArtist.copy(fontWeight = FontWeight.SemiBold),
-                        color = Color(0xFFFF6B6B),
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(10.dp))
-                            .echoPressScale(0.92f, onClick = onDelete)
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                    )
-                    Spacer(modifier = Modifier.weight(1f))
-                }
-                Text(
-                    text = "Cancel",
-                    style = EchoTextStyles.MiniPlayerArtist,
-                    color = EchoColors.TextSecondary,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .echoPressScale(0.92f, onClick = onDismiss)
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                )
                 Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(EchoColors.EchoPurple)
-                        .echoPressScale(0.92f) {
+                        .weight(1f)
+                        .height(44.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(Color(0xFF3A3A3C))
+                        .echoPressScale(0.95f, onClick = onDismiss),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "Cancel",
+                        fontFamily = InterFontFamily,
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 15.sp,
+                        color = EchoColors.White,
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(44.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(if (canConfirm) Color(0xFFFB2C48) else Color(0x66FB2C48))
+                        .echoPressScale(0.95f) {
                             val trimmed = name.trim()
-                            if (trimmed.isNotEmpty()) {
-                                onConfirm(trimmed)
-                            }
-                        }
-                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                            if (trimmed.isNotEmpty()) onConfirm(trimmed)
+                        },
+                    contentAlignment = Alignment.Center,
                 ) {
                     Text(
                         text = if (isEditing) "Save" else "Create",
-                        style = EchoTextStyles.MiniPlayerArtist.copy(fontWeight = FontWeight.SemiBold),
-                        color = EchoColors.White,
+                        fontFamily = InterFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp,
+                        color = EchoColors.White.copy(alpha = if (canConfirm) 1f else 0.6f),
+                    )
+                }
+            }
+
+            if (isEditing && onDelete != null) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(42.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(Color(0x28F7313E))
+                        .border(0.6.dp, Color(0x66F7313E), RoundedCornerShape(50))
+                        .echoPressScale(0.96f, onClick = onDelete),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "Delete Playlist",
+                        fontFamily = InterFontFamily,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 14.sp,
+                        color = Color(0xFFF7313E),
                     )
                 }
             }
@@ -179,7 +232,7 @@ fun CreateEditPlaylistModal(
 }
 
 /**
- * Scrim-free Liquid Glass sheet for adding a track to one of the user's custom playlists.
+ * Draggable bottom sheet for adding a track to one of the user's custom playlists.
  */
 @Composable
 fun AddToPlaylistSheet(
@@ -192,120 +245,122 @@ fun AddToPlaylistSheet(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val maxModalHeight = (LocalConfiguration.current.screenHeightDp - 32).coerceAtLeast(180).dp
-    val shape = RoundedCornerShape(30.dp)
-    Box(
-        modifier = modifier
-            .fillMaxSize()
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = onDismiss,
-            ),
-        contentAlignment = Alignment.Center,
+    EchoDraggableBottomSheet(
+        onDismiss = onDismiss,
+        modifier = modifier,
     ) {
-        Column(
-            modifier = Modifier
-                .width(292.dp)
-                .heightIn(max = maxModalHeight)
-                .echoLiquid(
-                    state = liquidState,
-                    target = GlassTarget.OtherModal,
-                    shape = shape,
-                    enabled = shadersEnabled,
-                )
-                .border(1.dp, EchoColors.GlassBorder, shape)
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    onClick = {},
-                )
-                .verticalScroll(rememberScrollState())
-                .padding(16.dp),
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(
-                text = "Add to Playlist",
-                style = EchoTextStyles.SheetTitle,
-            )
-            Text(
-                text = "${track.title} · ${track.artist}",
-                style = EchoTextStyles.MiniPlayerArtist,
-                color = EchoColors.TextSecondary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Spacer(modifier = Modifier.height(10.dp))
-            HorizontalDivider(color = EchoColors.White.copy(alpha = 0.14f), thickness = 1.dp)
-            Spacer(modifier = Modifier.height(6.dp))
-
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .echoPressScale(0.96f, onClick = onCreateNewPlaylist)
-                    .padding(horizontal = 8.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(
-                    painter = painterResource(R.drawable.ic_ctx_playlist_add),
-                    contentDescription = null,
-                    tint = EchoColors.EchoPurple,
-                    modifier = Modifier.size(18.dp),
-                )
-                Spacer(modifier = Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "+ New Playlist",
-                    style = EchoTextStyles.SheetBody.copy(fontSize = 15.sp, fontWeight = FontWeight.SemiBold),
+                    text = "Add to Playlist",
+                    fontFamily = InterFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 20.sp,
                     color = EchoColors.White,
                 )
-            }
-
-            if (playlists.isEmpty()) {
                 Text(
-                    text = "No playlists yet. Tap above to create one.",
+                    text = "${track.title} · ${track.artist}",
                     style = EchoTextStyles.MiniPlayerArtist,
-                    color = EchoColors.TextMuted,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp),
+                    color = EchoColors.TextSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
-            } else {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 240.dp)
-                        .verticalScroll(rememberScrollState()),
-                ) {
-                    playlists.forEach { pl ->
-                        Row(
+            }
+            ProfileCloseButton(onClick = onDismiss)
+        }
+
+        Spacer(modifier = Modifier.height(14.dp))
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(16.dp))
+                .background(Color(0xFF27262C))
+                .clickable(onClick = onCreateNewPlaylist)
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                painter = painterResource(R.drawable.ic_figma_list_plus),
+                contentDescription = null,
+                tint = Color(0xFFFB2C48),
+                modifier = Modifier.size(20.dp),
+            )
+            Spacer(modifier = Modifier.width(12.dp))
+            Text(
+                text = "New Playlist",
+                fontFamily = InterFontFamily,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 15.sp,
+                color = EchoColors.White,
+            )
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+
+        if (playlists.isEmpty()) {
+            Text(
+                text = "No playlists yet. Tap New Playlist to create one and add this song.",
+                fontFamily = InterFontFamily,
+                fontSize = 13.sp,
+                color = EchoColors.TextSecondary,
+                modifier = Modifier.padding(horizontal = 4.dp, vertical = 12.dp),
+            )
+        } else {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 320.dp)
+                    .verticalScroll(rememberScrollState())
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Color(0xFF27262C)),
+            ) {
+                playlists.forEachIndexed { idx, pl ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onSelectPlaylist(pl) }
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        EchoArtwork(
+                            url = pl.coverUrl ?: pl.tracks.firstOrNull()?.thumbnailUrl,
+                            contentDescription = pl.name,
+                            fallbackRes = null,
+                            modifier = Modifier
+                                .size(42.dp)
+                                .clip(RoundedCornerShape(8.dp)),
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = pl.name,
+                                fontFamily = InterFontFamily,
+                                fontWeight = FontWeight.Medium,
+                                fontSize = 15.sp,
+                                color = EchoColors.White,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = "${pl.tracks.size} ${if (pl.tracks.size == 1) "song" else "songs"}",
+                                fontFamily = InterFontFamily,
+                                fontSize = 12.sp,
+                                color = EchoColors.TextSecondary,
+                            )
+                        }
+                    }
+                    if (idx < playlists.lastIndex) {
+                        Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .echoPressScale(0.97f) { onSelectPlaylist(pl) }
-                                .padding(horizontal = 8.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            EchoArtwork(
-                                url = pl.coverUrl ?: pl.tracks.firstOrNull()?.thumbnailUrl,
-                                contentDescription = pl.name,
-                                fallbackRes = null,
-                                modifier = Modifier
-                                    .size(36.dp)
-                                    .clip(RoundedCornerShape(8.dp)),
-                            )
-                            Spacer(modifier = Modifier.width(10.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = pl.name,
-                                    style = EchoTextStyles.SheetBody.copy(fontSize = 14.sp),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    text = "${pl.tracks.size} ${if (pl.tracks.size == 1) "song" else "songs"}",
-                                    style = EchoTextStyles.MiniPlayerArtist,
-                                    color = EchoColors.TextMuted,
-                                )
-                            }
-                        }
+                                .padding(start = 68.dp)
+                                .height(0.5.dp)
+                                .background(Color.White.copy(alpha = 0.08f)),
+                        )
                     }
                 }
             }
@@ -314,7 +369,7 @@ fun AddToPlaylistSheet(
 }
 
 /**
- * Scrim-free Liquid Glass modal showing full error details with Copy + Close.
+ * Native iOS 27 `ios-alert` style modal showing full error details with side-by-side Copy + Close.
  */
 @Composable
 fun ErrorDetailModal(
@@ -326,10 +381,12 @@ fun ErrorDetailModal(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val shape = RoundedCornerShape(24.dp)
+    val cardShape = RoundedCornerShape(28.dp)
+    val hairline = Color.White.copy(alpha = 0.12f)
     Box(
         modifier = modifier
             .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.55f))
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
@@ -339,56 +396,94 @@ fun ErrorDetailModal(
     ) {
         Column(
             modifier = Modifier
-                .width(320.dp)
-                .echoLiquid(
-                    state = liquidState,
-                    target = GlassTarget.OtherModal,
-                    shape = shape,
-                    enabled = shadersEnabled,
-                )
-                .border(1.dp, Color(0x66FF5E5E), shape)
+                .width(296.dp)
+                .clip(cardShape)
+                .background(Color(0xFF1E1D22))
+                .border(0.5.dp, hairline, cardShape)
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
                     onClick = {},
-                )
-                .padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+                ),
+            horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Text(
-                text = summary,
-                style = EchoTextStyles.SheetTitle,
-                color = EchoColors.White,
-            )
-            Text(
-                text = rawDetail,
-                style = EchoTextStyles.MiniPlayerArtist,
-                color = EchoColors.TextSecondary,
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 200.dp)
-                    .verticalScroll(rememberScrollState()),
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End,
+                    .padding(horizontal = 22.dp, vertical = 20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text(
-                    text = "Copy",
-                    style = EchoTextStyles.MiniPlayerArtist.copy(fontWeight = FontWeight.SemiBold),
-                    color = EchoColors.EchoPurple,
-                    modifier = Modifier
-                        .echoPressScale(0.92f, onClick = onCopy)
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    text = summary,
+                    fontFamily = InterFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 17.sp,
+                    color = EchoColors.White,
+                    textAlign = TextAlign.Center,
                 )
                 Text(
-                    text = "Close",
-                    style = EchoTextStyles.MiniPlayerArtist.copy(fontWeight = FontWeight.SemiBold),
-                    color = EchoColors.White,
+                    text = rawDetail,
+                    fontFamily = InterFontFamily,
+                    fontWeight = FontWeight.Normal,
+                    fontSize = 13.sp,
+                    lineHeight = 18.sp,
+                    color = EchoColors.TextSecondary,
+                    textAlign = TextAlign.Center,
                     modifier = Modifier
-                        .echoPressScale(0.92f, onClick = onDismiss)
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                        .fillMaxWidth()
+                        .heightIn(max = 200.dp)
+                        .verticalScroll(rememberScrollState()),
                 )
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(0.5.dp)
+                    .background(hairline),
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxSize()
+                        .clickable(onClick = onCopy),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "Copy",
+                        fontFamily = InterFontFamily,
+                        fontWeight = FontWeight.Normal,
+                        fontSize = 17.sp,
+                        color = EchoColors.White,
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .width(0.5.dp)
+                        .height(48.dp)
+                        .background(hairline),
+                )
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxSize()
+                        .clickable(onClick = onDismiss),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "Close",
+                        fontFamily = InterFontFamily,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 17.sp,
+                        color = Color(0xFFFB2C48),
+                    )
+                }
             }
         }
     }

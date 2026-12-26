@@ -81,11 +81,16 @@ fun MiniPlayerDisc(
     shadersEnabled: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    rotateArt: Boolean = true,
 ) {
     val animatedProgress = remember(track.id) { Animatable(progress.coerceIn(0f, 1f)) }
     var discRotationDeg by remember { mutableFloatStateOf(0f) }
 
-    LaunchedEffect(isPlaying) {
+    LaunchedEffect(isPlaying, rotateArt) {
+        if (!rotateArt) {
+            discRotationDeg = 0f
+            return@LaunchedEffect
+        }
         if (!isPlaying) return@LaunchedEffect
         var lastNs = 0L
         while (true) {
@@ -236,16 +241,29 @@ fun MiniPlayerExpandedPill(
                 },
             ) { current ->
                 Column(verticalArrangement = Arrangement.Center) {
-                    Text(
-                        text = current.title,
-                        style = EchoTextStyles.MiniPlayerTitle,
-                        maxLines = 1,
-                        modifier = Modifier.basicMarquee(
-                            iterations = Int.MAX_VALUE,
-                            initialDelayMillis = 1200,
-                            velocity = 30.dp,
-                        ),
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = current.title,
+                            style = EchoTextStyles.MiniPlayerTitle,
+                            maxLines = 1,
+                            modifier = Modifier
+                                .weight(1f, fill = false)
+                                .basicMarquee(
+                                    iterations = Int.MAX_VALUE,
+                                    initialDelayMillis = 1200,
+                                    velocity = 30.dp,
+                                ),
+                        )
+                        if (current.isExplicit) {
+                            ExplicitBadgeIcon(
+                                tint = EchoColors.White.copy(alpha = 0.72f),
+                                sizeDp = 12,
+                            )
+                        }
+                    }
                     Text(
                         text = current.artist,
                         fontFamily = InterFontFamily,

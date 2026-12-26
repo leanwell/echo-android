@@ -5,7 +5,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 
 private val EchoDarkColorScheme = darkColorScheme(
-    primary = EchoColors.EchoPurple,
+    primary = EchoColors.EchoAccent,
     onPrimary = EchoColors.White,
     secondary = EchoColors.TextSecondary,
     onSecondary = EchoColors.Black,
