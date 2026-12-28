@@ -157,8 +157,8 @@ class EchoSimpleBasePlayer(
             else -> STATE_READY
         }
 
-        val playlist = snap.queueTracks.map { track ->
-            buildMediaItemData(track, snap.currentTrack?.id, art)
+        val playlist = snap.queueTracks.mapIndexed { index, track ->
+            buildMediaItemData("$index:${track.id}", track, snap.currentTrack?.id, art)
         }
 
         val currentIdx = snap.currentIndex?.toInt()?.takeIf { it in playlist.indices } ?: 0
@@ -216,6 +216,7 @@ class EchoSimpleBasePlayer(
     }
 
     private fun buildMediaItemData(
+        uid: String,
         track: Track,
         activeTrackId: String?,
         art: TrackArtworkState,
@@ -255,7 +256,7 @@ class EchoSimpleBasePlayer(
             C.TIME_UNSET
         }
 
-        return MediaItemData.Builder(track.id)
+        return MediaItemData.Builder(uid)
             .setMediaItem(mediaItem)
             .setMediaMetadata(metadata)
             .setDurationUs(durationUs)

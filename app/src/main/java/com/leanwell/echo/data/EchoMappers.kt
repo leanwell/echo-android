@@ -28,7 +28,7 @@ fun RustTrack.toUiTrack(savedIds: Set<String> = emptySet()): Track = Track(
     durationSecs = durationSecs.toInt().coerceAtLeast(1),
     coverRes = null,
     isSaved = id in savedIds,
-    thumbnailUrl = thumbnailUrl,
+    thumbnailUrl = OfflineArtworkStore.resolveLocalOrRemote(id, thumbnailUrl),
     artistId = artistId,
     albumId = albumId,
     isVideo = isVideo,
@@ -44,7 +44,7 @@ fun Track.toRustTrack(): RustTrack = RustTrack(
     albumId = albumId,
     year = year,
     durationSecs = durationSecs.coerceAtLeast(0).toUInt(),
-    thumbnailUrl = thumbnailUrl,
+    thumbnailUrl = OfflineArtworkStore.unwrapToRemote(thumbnailUrl),
     isVideo = isVideo,
     isExplicit = isExplicit,
 )

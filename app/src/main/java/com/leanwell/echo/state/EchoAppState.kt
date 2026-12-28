@@ -222,8 +222,13 @@ class EchoAppState(
             }
 
             val afterIdx = if (backendCurrentIndex >= 0) backendCurrentIndex + 1 else 0
-            val upcoming = if (afterIdx in snapshot.queueTracks.indices) {
-                snapshot.queueTracks.subList(afterIdx, snapshot.queueTracks.size)
+            val effectiveEnd = if (!snapshot.radioEnabled || snapshot.offlineMode) {
+                snapshot.playlistEndIdx.toInt().coerceIn(afterIdx, snapshot.queueTracks.size)
+            } else {
+                snapshot.queueTracks.size
+            }
+            val upcoming = if (afterIdx < effectiveEnd) {
+                snapshot.queueTracks.subList(afterIdx, effectiveEnd)
             } else {
                 emptyList()
             }
@@ -829,7 +834,10 @@ class EchoAppState(
     fun refillDefaultQueue() {
         val repo = repository
         if (repo != null) {
-            val picks = repo.state.value.homePicks.filter { isValidYtmVideoId(it.id) }
+            val existingIds = repo.state.value.queueTracks.mapTo(HashSet()) { it.id }
+            val picks = repo.state.value.homePicks
+                .filter { isValidYtmVideoId(it.id) && it.id !in existingIds }
+                .distinctBy { it.id }
             if (picks.isNotEmpty() && repo.state.value.currentTrack != null) {
                 picks.take(6).forEach { repo.addToQueue(it) }
             }

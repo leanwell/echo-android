@@ -30,8 +30,10 @@ import uniffi.echo_core.TempStorageStats
 import uniffi.echo_core.Track
 import uniffi.echo_core.UiStateSnapshot
 import uniffi.echo_core.initEchoLogging
+import com.leanwell.echo.ui.components.upgradeArtworkUrl
 import java.io.File
 import java.net.URL
+import java.util.concurrent.ConcurrentHashMap
 
 data class PlaybackProgress(
     val positionMs: Long = 0L,
@@ -93,8 +95,10 @@ class EchoCoreRepository(
     private var isAppForeground: Boolean = true
     private var isExpandedOpen: Boolean = false
     private var isAudioMeterActive: Boolean = false
+    private val backfillAttemptedIds = ConcurrentHashMap.newKeySet<String>()
 
     init {
+        OfflineArtworkStore.init(File(appContext.filesDir, "downloads"))
         System.loadLibrary("echo_core")
         initEchoLogging()
 
@@ -108,6 +112,7 @@ class EchoCoreRepository(
                     audioLevel = _progress.value.audioLevel,
                 )
                 refreshArtworkIfNeeded(snapshot.currentTrack)
+                backfillDownloadedArtwork(snapshot)
             }
 
             override fun onPlaybackProgress(posMs: ULong, durationMs: ULong, audioLevel: Float) {
@@ -189,15 +194,64 @@ class EchoCoreRepository(
         }
     }
 
-    private fun cacheTrackArtworkForOffline(track: Track) {
-        val url = track.thumbnailUrl?.takeIf { it.isNotBlank() } ?: return
+    private fun backfillDownloadedArtwork(snapshot: UiStateSnapshot) {
+        if (snapshot.offlineMode) return
+        for (track in snapshot.downloadedTracks) {
+            if (OfflineArtworkStore.needsHighResUpgrade(track.id) && backfillAttemptedIds.add(track.id)) {
+                cacheTrackArtworkForOffline(track, forceUpgrade = true)
+            }
+        }
+    }
+
+    private fun downloadUrlToFile(url: String, dest: File): Boolean = runCatching {
+        URL(url).openStream().use { input ->
+            dest.outputStream().use { output -> input.copyTo(output) }
+        }
+        dest.exists() && dest.length() > 0L
+    }.getOrDefault(false)
+
+    private fun cacheTrackArtworkForOffline(track: Track, forceUpgrade: Boolean = false) {
+        val rawUrl = track.thumbnailUrl?.takeIf { it.isNotBlank() } ?: return
+        val remoteUrl = OfflineArtworkStore.unwrapToRemote(rawUrl) ?: return
+        if (!remoteUrl.startsWith("http://", ignoreCase = true) &&
+            !remoteUrl.startsWith("https://", ignoreCase = true)
+        ) {
+            return
+        }
+        val upgradedUrl = upgradeArtworkUrl(remoteUrl, 1080)
         scope.launch {
             runCatching {
                 val dir = File(appContext.filesDir, "downloads").apply { mkdirs() }
                 val dest = File(dir, "${track.id}.jpg")
-                if (dest.exists() && dest.length() > 0L) return@launch
-                URL(url).openStream().use { input ->
-                    dest.outputStream().use { output -> input.copyTo(output) }
+                if (dest.exists() &&
+                    dest.length() > 0L &&
+                    !forceUpgrade &&
+                    !OfflineArtworkStore.needsHighResUpgrade(track.id)
+                ) {
+                    OfflineArtworkStore.register(track.id, dest, remoteUrl)
+                    return@launch
+                }
+                val part = File(dir, "${track.id}.jpg.part")
+                val downloaded = downloadUrlToFile(upgradedUrl, part) ||
+                    (upgradedUrl != remoteUrl && downloadUrlToFile(remoteUrl, part))
+                if (downloaded) {
+                    val existingDim = OfflineArtworkStore.readMaxDimension(dest)
+                    val newDim = OfflineArtworkStore.readMaxDimension(part)
+                    if (dest.exists() && existingDim > 0 && newDim < existingDim) {
+                        part.delete()
+                        OfflineArtworkStore.register(track.id, dest, remoteUrl)
+                        return@launch
+                    }
+                    if (dest.exists()) dest.delete()
+                    if (part.renameTo(dest)) {
+                        OfflineArtworkStore.register(track.id, dest, remoteUrl)
+                    } else {
+                        part.copyTo(dest, overwrite = true)
+                        part.delete()
+                        OfflineArtworkStore.register(track.id, dest, remoteUrl)
+                    }
+                } else {
+                    part.delete()
                 }
             }
         }
@@ -237,6 +291,10 @@ class EchoCoreRepository(
 
     fun setNetworkPolicy(isMetered: Boolean, isBatterySaver: Boolean) {
         core.setNetworkPolicy(isMetered, isBatterySaver)
+    }
+
+    fun setNetworkOffline(isOffline: Boolean) {
+        core.setNetworkOffline(isOffline)
     }
 
     fun setFocusDuckGain(gain: Float) {
@@ -292,7 +350,12 @@ class EchoCoreRepository(
         core.downloadTrack(track)
     }
     fun cancelDownload(trackId: String) = core.cancelDownload(trackId)
-    fun removeDownloadedTrack(trackId: String) = core.removeDownloadedTrack(trackId)
+    fun removeDownloadedTrack(trackId: String) {
+        core.removeDownloadedTrack(trackId)
+        File(appContext.filesDir, "downloads/$trackId.jpg").delete()
+        OfflineArtworkStore.remove(trackId)
+        backfillAttemptedIds.remove(trackId)
+    }
     fun createCustomPlaylist(name: String) = core.createCustomPlaylist(name)
     fun createCustomPlaylistWithTrack(name: String, initialTrack: Track?) =
         core.createCustomPlaylistWithTrack(name, initialTrack)

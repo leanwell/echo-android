@@ -75,6 +75,10 @@ class EchoAppContainer(private val appContext: Context) {
 
     private fun registerNetworkAndPowerObservers() {
         connectivityManager.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                pushNetworkAndPowerPolicy()
+            }
+
             override fun onCapabilitiesChanged(
                 network: Network,
                 networkCapabilities: NetworkCapabilities,
@@ -101,9 +105,11 @@ class EchoAppContainer(private val appContext: Context) {
     private fun pushNetworkAndPowerPolicy() {
         val activeNetwork = connectivityManager.activeNetwork
         val caps = activeNetwork?.let { connectivityManager.getNetworkCapabilities(it) }
+        val isOffline = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) != true
         val isUnmetered = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) == true
         val isMetered = connectivityManager.isActiveNetworkMetered || !isUnmetered
         val isBatterySaver = powerManager.isPowerSaveMode
         repository.setNetworkPolicy(isMetered = isMetered, isBatterySaver = isBatterySaver)
+        repository.setNetworkOffline(isOffline)
     }
 }

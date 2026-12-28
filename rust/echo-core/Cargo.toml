@@ -1,6 +1,6 @@
 [package]
 name = "echo_core"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "Native Android Rust core for Echo YouTube Music player"
 
@@ -64,4 +64,6 @@ opt-level = 2
 lto = "thin"
 codegen-units = 1
 strip = "debuginfo"
-panic = "abort"
+
+[patch.crates-io]
+rustypipe = { path = "../vendor/rustypipe" }

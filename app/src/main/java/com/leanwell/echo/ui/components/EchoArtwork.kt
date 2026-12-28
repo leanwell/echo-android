@@ -6,7 +6,12 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import com.leanwell.echo.data.OfflineArtworkStore
+import java.io.File
+import java.net.URI
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
@@ -49,11 +54,23 @@ fun EchoArtwork(
         }
     } else {
         val context = LocalContext.current
-        val request = remember(resolvedUrl, applyLetterboxCrop) {
+        val offlineArtRevision by OfflineArtworkStore.revision.collectAsState()
+        val isLocalFile = resolvedUrl.startsWith("file://", ignoreCase = true)
+        val fileVersion = remember(resolvedUrl, offlineArtRevision, isLocalFile) {
+            if (isLocalFile) {
+                runCatching { File(URI(resolvedUrl)).lastModified() }.getOrDefault(0L)
+            } else {
+                0L
+            }
+        }
+        val request = remember(resolvedUrl, applyLetterboxCrop, fileVersion) {
             ImageRequest.Builder(context)
                 .data(resolvedUrl)
                 .crossfade(true)
                 .apply {
+                    if (isLocalFile) {
+                        memoryCacheKey("$resolvedUrl#$fileVersion")
+                    }
                     if (applyLetterboxCrop) {
                         transformations(LetterboxCropTransformation())
                     }
@@ -75,10 +92,11 @@ fun EchoArtwork(
     }
 }
 
-private fun upgradeArtworkUrl(url: String, dim: Int): String {
+internal fun upgradeArtworkUrl(url: String, dim: Int): String {
     if (url.contains("i.ytimg.com") || url.contains("img.youtube.com")) {
         if (dim >= 720) {
-            return url
+            val base = url.substringBefore('?')
+            return base
                 .replace("/default.jpg", "/sddefault.jpg")
                 .replace("/mqdefault.jpg", "/sddefault.jpg")
                 .replace("/hqdefault.jpg", "/sddefault.jpg")

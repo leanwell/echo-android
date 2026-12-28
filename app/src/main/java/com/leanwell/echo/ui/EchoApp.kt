@@ -1141,6 +1141,7 @@ fun EchoApp(
                                 recentRow2 = featuredPlaylists,
                                 isTrackSaved = state::isTrackSaved,
                                 isLoading = homeLoading,
+                                isOffline = isOffline,
                                 glassTopPicks = effectiveShaderSettings.glassTopPicks,
                                 showBrowseShader = showHomeShader,
                                 discoverLatest = discoverLatest,

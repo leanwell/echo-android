@@ -81,6 +81,7 @@ fun HomeScreen(
     onCardLongClick: (Track) -> Unit,
     modifier: Modifier = Modifier,
     isLoading: Boolean = false,
+    isOffline: Boolean = false,
     glassTopPicks: Boolean = false,
     showBrowseShader: Boolean = false,
     discoverLatest: List<Track> = emptyList(),
@@ -186,25 +187,110 @@ fun HomeScreen(
                 }
             }
             Spacer(modifier = Modifier.height(16.dp))
-            SectionHeader(title = "Top Picks For You")
-        Spacer(modifier = Modifier.height(8.dp))
-        if (isLoading && topPicks.isEmpty()) {
-            SkeletonRow(cardWidthDp = 212, cardHeightDp = 282, spacingDp = 14)
-        } else {
-            LazyRow(
-                contentPadding = PaddingValues(horizontal = 21.dp),
-                horizontalArrangement = Arrangement.spacedBy(14.dp),
-            ) {
-                items(topPicks, key = { "pick_${it.id}" }) { item ->
-                    TopPickCard(
-                        track = item,
-                        onClick = { onTopPickClick(item) },
-                        onLongClick = { onCardLongClick(item) },
-                        glassStyle = glassTopPicks,
+            val isHomeEmpty = !isLoading &&
+                topPicks.isEmpty() &&
+                recentRow1.isEmpty() &&
+                discoverLatest.isEmpty() &&
+                discoverArtists.isEmpty()
+            if (isHomeEmpty) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 32.dp, vertical = 72.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    androidx.compose.material3.Icon(
+                        painter = painterResource(R.drawable.ic_cloud_off),
+                        contentDescription = if (isOffline) "No internet connection" else "No content",
+                        tint = EchoColors.White.copy(alpha = 0.45f),
+                        modifier = Modifier.size(48.dp),
                     )
+                    Spacer(modifier = Modifier.height(16.dp))
+                    Text(
+                        text = if (isOffline) "No Internet Connection" else "Nothing Here Yet",
+                        fontFamily = InterFontFamily,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 20.sp,
+                        color = EchoColors.White,
+                        textAlign = TextAlign.Center,
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = if (isOffline) {
+                            "No cached songs or albums yet. Connect to the internet and play a song to see your picks and listening history here."
+                        } else {
+                            "Couldn't load Home right now. Play a song or try again to see your picks here."
+                        },
+                        fontFamily = InterFontFamily,
+                        fontSize = 14.sp,
+                        lineHeight = 20.sp,
+                        color = EchoColors.White.copy(alpha = 0.62f),
+                        textAlign = TextAlign.Center,
+                    )
+                    if (onRefresh != null) {
+                        Spacer(modifier = Modifier.height(16.dp))
+                        Text(
+                            text = "Try Again",
+                            fontFamily = InterFontFamily,
+                            fontWeight = FontWeight.Medium,
+                            fontSize = 14.sp,
+                            color = Color(0xFFFB2C48),
+                            modifier = Modifier
+                                .clickable { onRefresh() }
+                                .padding(horizontal = 16.dp, vertical = 8.dp),
+                        )
+                    }
+                }
+            } else {
+                SectionHeader(title = "Top Picks For You")
+                Spacer(modifier = Modifier.height(8.dp))
+                if (isLoading && topPicks.isEmpty()) {
+                    SkeletonRow(cardWidthDp = 212, cardHeightDp = 282, spacingDp = 14)
+                } else if (topPicks.isEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 21.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        androidx.compose.material3.Icon(
+                            painter = painterResource(
+                                if (isOffline) R.drawable.ic_cloud_off else R.drawable.ic_figma_note,
+                            ),
+                            contentDescription = if (isOffline) "No cached picks" else "Play a song",
+                            tint = EchoColors.White.copy(alpha = 0.45f),
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Text(
+                            text = if (isOffline) {
+                                "No cached picks yet. Connect or play a song to show them here."
+                            } else {
+                                "Play a song to see your Top Picks here."
+                            },
+                            fontFamily = InterFontFamily,
+                            fontSize = 14.sp,
+                            lineHeight = 19.sp,
+                            color = EchoColors.White.copy(alpha = 0.56f),
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                } else {
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 21.dp),
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        items(topPicks, key = { "pick_${it.id}" }) { item ->
+                            TopPickCard(
+                                track = item,
+                                onClick = { onTopPickClick(item) },
+                                onLongClick = { onCardLongClick(item) },
+                                glassStyle = glassTopPicks,
+                            )
+                        }
+                    }
                 }
             }
-        }
 
         if (recentRow1.isNotEmpty() || isLoading) {
             Spacer(modifier = Modifier.height(35.dp))

@@ -151,6 +151,24 @@ impl QueueState {
         }
     }
 
+    /// Drops any auto-populated radio tracks past `playlist_end_idx` (never removing the current track).
+    pub fn truncate_radio_tail(&mut self) -> bool {
+        let keep_len = self
+            .playlist_end_idx
+            .max(self.current_index.map_or(0, |i| i + 1))
+            .min(self.tracks.len());
+        if keep_len < self.tracks.len() {
+            self.tracks.truncate(keep_len);
+            if let Some(ref mut orig) = self.unshuffled_tracks {
+                let keep_ids: HashSet<String> =
+                    self.tracks.iter().map(|t| t.id.clone()).collect();
+                orig.retain(|t| keep_ids.contains(&t.id));
+            }
+            return true;
+        }
+        false
+    }
+
     /// Enqueues a manually added track in the user section (before auto-populated radio tracks).
     pub fn enqueue_user_track(&mut self, track: Track) {
         if self.tracks.is_empty() || self.current_index.is_none() {
@@ -543,6 +561,7 @@ pub struct EchoCore {
     progress_mode: Arc<AtomicU8>,
     is_metered: Arc<AtomicBool>,
     is_battery_saver: Arc<AtomicBool>,
+    is_network_offline: Arc<AtomicBool>,
     shutdown_flag: Arc<AtomicBool>,
 }
 
@@ -567,6 +586,7 @@ impl EchoCore {
         let temp_path = Path::new(&temp_dir).to_path_buf();
         temp::init_paths(data_path.clone(), cache_path.clone(), temp_path);
         temp::sweep_on_startup();
+        install_rust_panic_logger(data_path.join("crash_reports"));
 
         // Mobile optimization: cap Tokio workers to 3 threads instead of spawning per-core stacks.
         let runtime = Arc::new(
@@ -626,6 +646,7 @@ impl EchoCore {
             ))),
             is_metered: Arc::new(AtomicBool::new(false)),
             is_battery_saver: Arc::new(AtomicBool::new(false)),
+            is_network_offline: Arc::new(AtomicBool::new(false)),
             shutdown_flag: Arc::new(AtomicBool::new(false)),
         });
 
@@ -812,6 +833,27 @@ impl EchoCore {
             .store(is_battery_saver, Ordering::Relaxed);
     }
 
+    pub fn set_network_offline(&self, is_offline: bool) {
+        let prev = self.is_network_offline.swap(is_offline, Ordering::Relaxed);
+        if is_offline && !prev {
+            if let Some(prev_task) = self.tasks.lock().radio_abort.take() {
+                prev_task.abort();
+            }
+            let truncated = {
+                let mut s = self.state.write();
+                s.radio_fetching = false;
+                if s.radio_resume_on_append {
+                    s.radio_resume_on_append = false;
+                    s.is_buffering = false;
+                }
+                s.queue.truncate_radio_tail()
+            };
+            if truncated {
+                self.emit_snapshot();
+            }
+        }
+    }
+
     pub fn set_focus_duck_gain(&self, gain: f32) {
         self.audio
             .send(AudioCommand::SetFocusDuckGain(gain.clamp(0.0, 1.0)));
@@ -884,7 +926,18 @@ impl EchoCore {
                     if s.home_seq != seq {
                         return;
                     }
-                    if !top_played.is_empty() {
+                    if let Some((cached_tracks, cached_playlists)) =
+                        core.store.get_cached_home_feeds(i64::MAX)
+                    {
+                        let mut merged = merge_home_picks(&top_played, &cached_tracks, &dismissed);
+                        if merged.is_empty() {
+                            merged = cached_tracks;
+                        }
+                        s.home_picks = merged;
+                        s.home_recently_played = recent_filtered;
+                        s.home_playlists = cached_playlists;
+                        s.home_status = LoadStateStatus::Loaded;
+                    } else if !top_played.is_empty() {
                         s.home_picks = top_played
                             .into_iter()
                             .filter(|t| !dismissed.contains(&t.id))
@@ -963,9 +1016,18 @@ impl EchoCore {
                     if s.discover_seq != seq {
                         return;
                     }
-                    s.discover_status = LoadStateStatus::Error {
-                        message: err.to_string(),
-                    };
+                    if let Some((cached_albums, cached_artists)) =
+                        core.store.get_cached_discover_feeds(i64::MAX)
+                        && (!cached_albums.is_empty() || !cached_artists.is_empty())
+                    {
+                        s.discover_latest = cached_albums;
+                        s.discover_artists = cached_artists;
+                        s.discover_status = LoadStateStatus::Loaded;
+                    } else {
+                        s.discover_status = LoadStateStatus::Error {
+                            message: err.to_string(),
+                        };
+                    }
                     drop(s);
                     core.emit_snapshot();
                 }
@@ -1220,7 +1282,7 @@ impl EchoCore {
         let radio_enabled = {
             let mut s = self.state.write();
             s.queue.play_list(vec![track.clone()], 0);
-            let radio = s.radio_enabled;
+            let radio = s.radio_enabled && !self.is_effective_offline(&s);
             if s.shuffle {
                 s.queue.set_shuffled(true, radio);
             }
@@ -1250,7 +1312,7 @@ impl EchoCore {
             let _ = self
                 .store
                 .set_setting("shuffle", if shuffle { "1" } else { "0" });
-            let radio = s.radio_enabled;
+            let radio = s.radio_enabled && !self.is_effective_offline(&s);
             if shuffle {
                 s.queue.set_shuffled(true, radio);
             }
@@ -1341,7 +1403,7 @@ impl EchoCore {
         let next = {
             let mut s = self.state.write();
             let shuffle = s.shuffle;
-            let radio = s.radio_enabled;
+            let radio = s.radio_enabled && !self.is_effective_offline(&s);
             let repeat = if s.repeat_mode == RepeatMode::One {
                 RepeatMode::All
             } else {
@@ -1357,7 +1419,8 @@ impl EchoCore {
                 let mut s = self.state.write();
                 s.is_playing = false;
                 s.position_ms = 0;
-                if s.radio_enabled {
+                let effective_radio = s.radio_enabled && !self.is_effective_offline(&s);
+                if effective_radio {
                     s.is_buffering = true;
                     s.radio_resume_on_append = true;
                     s.queue.current_track().cloned()
@@ -2165,6 +2228,14 @@ impl EchoCore {
             s.radio_enabled = radio_enabled;
             s.audio_focus_mode = audio_focus_mode;
             s.offline_mode = offline_mode;
+            if offline_mode {
+                s.radio_fetching = false;
+                if s.radio_resume_on_append {
+                    s.radio_resume_on_append = false;
+                    s.is_buffering = false;
+                }
+                s.queue.truncate_radio_tail();
+            }
             s.stream_quality = stream_quality;
             s.download_quality = download_quality;
 
@@ -2639,7 +2710,7 @@ impl EchoCore {
 
         let (offline_mode, stream_quality) = {
             let s = self.state.read();
-            (s.offline_mode, s.stream_quality)
+            (self.is_effective_offline(&s), s.stream_quality)
         };
 
         if let Ok(Some(rec)) = self.store.get_downloaded_track(&track.id) {
@@ -2661,19 +2732,6 @@ impl EchoCore {
             }
         }
 
-        if offline_mode {
-            if !crossfade_in {
-                self.audio.send(AudioCommand::Stop);
-            }
-            self.state.write().is_buffering = false;
-            self.emit_snapshot();
-            self.listener.on_toast(
-                format!("\"{}\" isn't downloaded (Offline Mode is on)", track.title),
-                true,
-            );
-            return;
-        }
-
         if let Some(cached) = self.audio.get_cached(&track.id) {
             self.audio.send(AudioCommand::PlayFile {
                 track_id: track.id.clone(),
@@ -2683,8 +2741,23 @@ impl EchoCore {
                 duration_secs: track.duration_secs,
                 crossfade_in,
             });
-            self.schedule_prefetch();
-            self.spawn_metadata_enrichment(track);
+            if !offline_mode {
+                self.schedule_prefetch();
+                self.spawn_metadata_enrichment(track);
+            }
+            return;
+        }
+
+        if offline_mode {
+            if !crossfade_in {
+                self.audio.send(AudioCommand::Stop);
+            }
+            self.state.write().is_buffering = false;
+            self.emit_snapshot();
+            self.listener.on_toast(
+                format!("\"{}\" isn't downloaded (offline)", track.title),
+                true,
+            );
             return;
         }
 
@@ -2797,12 +2870,18 @@ impl EchoCore {
         }
     }
 
+    fn is_effective_offline(&self, state: &MutableState) -> bool {
+        state.offline_mode || self.is_network_offline.load(Ordering::Relaxed)
+    }
+
     fn schedule_prefetch(self: &Arc<Self>) {
-        if self.is_battery_saver.load(Ordering::Relaxed) {
+        if self.is_battery_saver.load(Ordering::Relaxed)
+            || self.is_network_offline.load(Ordering::Relaxed)
+        {
             return;
         }
         let is_metered = self.is_metered.load(Ordering::Relaxed);
-        let (window, cur_tracks): (usize, Vec<Track>) = {
+        let (current_id, cur_tracks): (Option<String>, Vec<Track>) = {
             let s = self.state.read();
             let count = if s.game_mode || is_metered { 2 } else { 3 };
             let Some(cur) = s.queue.current_index else {
@@ -2812,6 +2891,7 @@ impl EchoCore {
             if len == 0 {
                 return;
             }
+            let current_id = s.queue.tracks.get(cur).map(|t| t.id.clone());
             let mut list = Vec::with_capacity(count);
             for offset in 0..count {
                 let idx = if s.repeat_mode == RepeatMode::All {
@@ -2823,20 +2903,25 @@ impl EchoCore {
                     list.push(s.queue.tracks[idx].clone());
                 }
             }
-            (count, list)
+            (current_id, list)
         };
-        let _ = window;
         let pinned_ids: Vec<String> = cur_tracks.iter().map(|t| t.id.clone()).collect();
         self.audio.set_pinned(pinned_ids);
 
         let core = Arc::clone(self);
         let task = self.runtime.spawn(async move {
             tokio::time::sleep(Duration::from_millis(400)).await;
-            if core.is_battery_saver.load(Ordering::Relaxed) {
+            if core.is_battery_saver.load(Ordering::Relaxed)
+                || core.is_network_offline.load(Ordering::Relaxed)
+            {
                 return;
             }
             let metered_now = core.is_metered.load(Ordering::Relaxed);
             for track in cur_tracks {
+                // Skip the active track so prefetch doesn't contend with immediate playback.
+                if current_id.as_deref() == Some(track.id.as_str()) {
+                    continue;
+                }
                 if !core.audio.try_mark_prefetch_inflight(&track.id) {
                     continue;
                 }
@@ -2863,7 +2948,7 @@ impl EchoCore {
     fn maybe_top_up_radio(self: &Arc<Self>) {
         let seed = {
             let s = self.state.read();
-            if !s.radio_enabled || s.radio_fetching {
+            if !s.radio_enabled || self.is_effective_offline(&s) || s.radio_fetching {
                 return;
             }
             let Some(cur) = s.queue.current_index else {
@@ -2886,7 +2971,12 @@ impl EchoCore {
         };
         let seq = {
             let mut s = self.state.write();
-            if !s.radio_enabled {
+            if !s.radio_enabled || self.is_effective_offline(&s) {
+                s.radio_fetching = false;
+                if s.radio_resume_on_append {
+                    s.radio_resume_on_append = false;
+                    s.is_buffering = false;
+                }
                 return;
             }
             s.radio_fetching = true;
@@ -2896,22 +2986,47 @@ impl EchoCore {
 
         let core = Arc::clone(self);
         let task = self.runtime.spawn(async move {
-            let offline_mode = core.state.read().offline_mode;
-            let mut fetched = if offline_mode {
-                core.state.read().downloaded_tracks.clone()
-            } else {
-                core.ytm
-                    .fetch_up_next(&seed.id, seed.artist_id.as_deref())
-                    .await
-                    .unwrap_or_default()
+            let fetch_res = core
+                .ytm
+                .fetch_up_next(&seed.id, seed.artist_id.as_deref())
+                .await;
+            let fetched = match fetch_res {
+                Ok(tracks) => tracks,
+                Err(_) => {
+                    let mut s = core.state.write();
+                    if s.radio_fetch_seq != seq {
+                        return;
+                    }
+                    s.radio_fetching = false;
+                    if s.radio_resume_on_append {
+                        s.radio_resume_on_append = false;
+                        s.is_buffering = false;
+                    }
+                    drop(s);
+                    core.emit_snapshot();
+                    return;
+                }
             };
 
+            let mut fetched = fetched;
             if fetched.is_empty() {
                 let s = core.state.read();
-                if offline_mode || s.downloaded_track_ids.contains(&seed.id) {
-                    if !s.downloaded_tracks.is_empty() {
-                        fetched = s.downloaded_tracks.clone();
+                if core.is_effective_offline(&s) {
+                    drop(s);
+                    let mut s = core.state.write();
+                    if s.radio_fetch_seq == seq {
+                        s.radio_fetching = false;
+                        if s.radio_resume_on_append {
+                            s.radio_resume_on_append = false;
+                            s.is_buffering = false;
+                        }
                     }
+                    drop(s);
+                    core.emit_snapshot();
+                    return;
+                } else if s.downloaded_track_ids.contains(&seed.id) && !s.downloaded_tracks.is_empty()
+                {
+                    fetched = s.downloaded_tracks.clone();
                 } else if !s.search_results.videos.is_empty() {
                     fetched = s.search_results.videos.clone();
                 } else if !s.live_search_results.videos.is_empty() {
@@ -2927,42 +3042,45 @@ impl EchoCore {
                     return;
                 }
                 s.radio_fetching = false;
-                let offline_only = s.offline_mode;
-                let home_fallback = if offline_only {
-                    s.downloaded_tracks.clone()
-                } else {
-                    s.home_picks.clone()
-                };
-                let mut added = if !fetched.is_empty() {
-                    s.queue.append_up_next(fetched.clone())
-                } else {
-                    0
-                };
-                if added == 0 && !home_fallback.is_empty() {
-                    added = s.queue.append_up_next(home_fallback.clone());
-                }
-                if added == 0 && s.queue.history.len() > 10 {
-                    s.queue.trim_history_keep_recent(10);
-                    if !fetched.is_empty() {
-                        added = s.queue.append_up_next(fetched);
-                    }
-                    if added == 0 && !home_fallback.is_empty() {
-                        s.queue.append_up_next(home_fallback);
-                    }
-                }
-                if s.radio_resume_on_append {
-                    s.radio_resume_on_append = false;
-                    let shuffle = s.shuffle;
-                    let repeat = s.repeat_mode;
-                    let radio = s.radio_enabled;
-                    if radio && s.queue.next_with_mode(shuffle, repeat, radio).is_some() {
-                        true
-                    } else {
+                if core.is_effective_offline(&s) {
+                    if s.radio_resume_on_append {
+                        s.radio_resume_on_append = false;
                         s.is_buffering = false;
+                    }
+                    false
+                } else {
+                    let home_fallback = s.home_picks.clone();
+                    let mut added = if !fetched.is_empty() {
+                        s.queue.append_up_next(fetched.clone())
+                    } else {
+                        0
+                    };
+                    if added == 0 && !home_fallback.is_empty() {
+                        added = s.queue.append_up_next(home_fallback.clone());
+                    }
+                    if added == 0 && s.queue.history.len() > 10 {
+                        s.queue.trim_history_keep_recent(10);
+                        if !fetched.is_empty() {
+                            added = s.queue.append_up_next(fetched);
+                        }
+                        if added == 0 && !home_fallback.is_empty() {
+                            s.queue.append_up_next(home_fallback);
+                        }
+                    }
+                    if s.radio_resume_on_append {
+                        s.radio_resume_on_append = false;
+                        let shuffle = s.shuffle;
+                        let repeat = s.repeat_mode;
+                        let radio = s.radio_enabled;
+                        if radio && s.queue.next_with_mode(shuffle, repeat, radio).is_some() {
+                            true
+                        } else {
+                            s.is_buffering = false;
+                            false
+                        }
+                    } else {
                         false
                     }
-                } else {
-                    false
                 }
             };
             if advance_after_append {
@@ -2976,6 +3094,62 @@ impl EchoCore {
             prev.abort();
         }
     }
+}
+
+fn install_rust_panic_logger(crash_dir: std::path::PathBuf) {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(move || {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let _ = std::fs::create_dir_all(&crash_dir);
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let thread_name = std::thread::current()
+                .name()
+                .unwrap_or("unnamed")
+                .to_string();
+            let location = info
+                .location()
+                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                .unwrap_or_else(|| "unknown".to_string());
+            let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = info.payload().downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "non-string panic payload".to_string()
+            };
+            let summary = format!("Rust panic at {location}: {payload}");
+            let bt = std::backtrace::Backtrace::capture();
+            let content = format!(
+                "Source: Rust\nTimeMs: {now_ms}\nSummary: {summary}\nApp: echo-core v{}\nThread: {thread_name}\nLocation: {location}\n\n{payload}\n\nBacktrace:\n{bt}\n",
+                env!("CARGO_PKG_VERSION"),
+            );
+            let path = crash_dir.join(format!("rust-{now_ms}.txt"));
+            let _ = std::fs::write(path, content);
+            if let Ok(entries) = std::fs::read_dir(&crash_dir) {
+                let mut files: Vec<_> = entries
+                    .filter_map(|e| e.ok())
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().is_some_and(|x| x == "txt"))
+                    .collect();
+                if files.len() > 15 {
+                    files.sort_by_key(|p| {
+                        std::fs::metadata(p)
+                            .and_then(|m| m.modified())
+                            .ok()
+                    });
+                    let remove_count = files.len() - 15;
+                    for old in files.into_iter().take(remove_count) {
+                        let _ = std::fs::remove_file(old);
+                    }
+                }
+            }
+            prev(info);
+        }));
+    });
 }
 
 fn spawn_audio_event_loop(core: Arc<EchoCore>, mut audio_rx: UnboundedReceiver<AudioEvent>) {
@@ -3095,7 +3269,7 @@ fn spawn_audio_event_loop(core: Arc<EchoCore>, mut audio_rx: UnboundedReceiver<A
                         let mut s = core.state.write();
                         let shuffle = s.shuffle;
                         let repeat = s.repeat_mode;
-                        let radio = s.radio_enabled;
+                        let radio = s.radio_enabled && !core.is_effective_offline(&s);
                         s.queue.next_with_mode(shuffle, repeat, radio)
                     };
                     if next.is_some() {
@@ -3117,7 +3291,7 @@ fn spawn_audio_event_loop(core: Arc<EchoCore>, mut audio_rx: UnboundedReceiver<A
                         let mut s = core.state.write();
                         let shuffle = s.shuffle;
                         let repeat = s.repeat_mode;
-                        let radio = s.radio_enabled;
+                        let radio = s.radio_enabled && !core.is_effective_offline(&s);
                         s.queue.next_with_mode(shuffle, repeat, radio)
                     };
                     if next.is_some() {
@@ -3129,8 +3303,10 @@ fn spawn_audio_event_loop(core: Arc<EchoCore>, mut audio_rx: UnboundedReceiver<A
                             s.is_playing = false;
                             s.position_ms = 0;
                             s.last_progress_at = None;
-            s.recorded_play_track_id = None;
-                            if s.radio_enabled {
+                            s.recorded_play_track_id = None;
+                            let effective_radio =
+                                s.radio_enabled && !core.is_effective_offline(&s);
+                            if effective_radio {
                                 s.is_buffering = true;
                                 s.radio_resume_on_append = true;
                                 s.queue.current_track().cloned()

@@ -2054,9 +2054,9 @@ impl ChunkedRangeReader {
             return Err(AudioError::Stream("stream cancelled".to_string()));
         }
         let client = Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .read_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(30))
+            .connect_timeout(Duration::from_secs(5))
+            .read_timeout(Duration::from_secs(8))
+            .timeout(Duration::from_secs(15))
             .build()
             .map_err(|e| AudioError::Stream(e.to_string()))?;
 
@@ -2113,6 +2113,34 @@ impl ChunkedRangeReader {
             return Err(AudioError::Stream("stream cancelled".to_string()));
         }
         let (url, user_agent, client, start, end, cancelled) = {
+            let mut store = self.store.lock();
+            if store.cancelled.load(Ordering::Acquire) {
+                return Err(AudioError::Stream("stream cancelled".to_string()));
+            }
+            if chunk_idx >= store.downloaded.len() || store.downloaded[chunk_idx] {
+                return Ok(());
+            }
+            // Wait briefly if a background prefetch is already downloading this chunk.
+            let was_inflight = store.inflight[chunk_idx];
+            drop(store);
+            if was_inflight {
+                let deadline = Instant::now() + Duration::from_secs(4);
+                while Instant::now() < deadline {
+                    if self.cancelled.load(Ordering::Acquire) {
+                        return Err(AudioError::Stream("stream cancelled".to_string()));
+                    }
+                    {
+                        let s = self.store.lock();
+                        if chunk_idx >= s.downloaded.len() || s.downloaded[chunk_idx] {
+                            return Ok(());
+                        }
+                        if !s.inflight[chunk_idx] {
+                            break;
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+            }
             let mut store = self.store.lock();
             if store.cancelled.load(Ordering::Acquire) {
                 return Err(AudioError::Stream("stream cancelled".to_string()));

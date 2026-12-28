@@ -123,6 +123,7 @@ private enum class SettingsPage(val title: String, val tab: EchoSettingsTab? = n
     Karaoke("Karaoke & Vocal Removal", EchoSettingsTab.Karaoke),
     Lyrics("Lyrics & Translations", EchoSettingsTab.Lyrics),
     Backup("Backup & Reset"),
+    CrashReports("Crash Reports"),
     About("About"),
 }
 
@@ -160,6 +161,7 @@ private val AllSettingsSearchEntries = listOf(
     SettingsSearchEntry("Lyric Source Priority", "Unison, BetterLyrics, LRCLIB, NetEase, YTM", SettingsPage.Lyrics),
     SettingsSearchEntry("About Echo", "Version, updates, license, credits", SettingsPage.About),
     SettingsSearchEntry("Backup & Reset", "Export or import settings JSON", SettingsPage.Backup),
+    SettingsSearchEntry("Crash Reports", "View, copy, share, or clear local crash logs", SettingsPage.CrashReports),
     SettingsSearchEntry("Timing Offset", "Fine-tune lyric sync", SettingsPage.Lyrics),
 )
 
@@ -626,7 +628,10 @@ fun SettingsScreen(
                     color = EchoColors.White,
                     modifier = Modifier.weight(1f),
                 )
-                if (currentPage != SettingsPage.Backup && currentPage != SettingsPage.About) {
+                if (currentPage != SettingsPage.Backup &&
+                    currentPage != SettingsPage.CrashReports &&
+                    currentPage != SettingsPage.About
+                ) {
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(14.dp))
@@ -967,12 +972,21 @@ fun SettingsScreen(
 
             // 5. General & Support (dedicated About button + Backup & Reset)
             val showAboutDot = updateCheckState is UpdateCheckState.Available && !hideUpdateNotifications
+            val crashReportCount = remember(currentPage) {
+                com.leanwell.echo.data.CrashReportStore.listReports(context).size
+            }
             SettingsGroupCard(header = "Support & About") {
                 SettingsNavRow(
                     label = "Backup & Reset",
                     value = null,
                     showDivider = true,
                     onClick = { currentPage = SettingsPage.Backup },
+                )
+                SettingsNavRow(
+                    label = "Crash Reports",
+                    value = if (crashReportCount > 0) "$crashReportCount" else null,
+                    showDivider = true,
+                    onClick = { currentPage = SettingsPage.CrashReports },
                 )
                 SettingsNavRow(
                     label = "About",
@@ -986,7 +1000,11 @@ fun SettingsScreen(
         }
 
         // Sub-page active panel (shown when user drills into any category)
-        if (currentPage != SettingsPage.Home && currentPage != SettingsPage.Backup && currentPage != SettingsPage.About) {
+        if (currentPage != SettingsPage.Home &&
+            currentPage != SettingsPage.Backup &&
+            currentPage != SettingsPage.CrashReports &&
+            currentPage != SettingsPage.About
+        ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1178,6 +1196,150 @@ fun SettingsScreen(
                 }
             }
             Spacer(modifier = Modifier.height(18.dp))
+        }
+
+        if (currentPage == SettingsPage.CrashReports) {
+            var reports by remember {
+                mutableStateOf(com.leanwell.echo.data.CrashReportStore.listReports(context))
+            }
+            var expandedFileName by remember { mutableStateOf<String?>(null) }
+            val dateFmt = remember { java.text.SimpleDateFormat("MMM d, yyyy · h:mm a", Locale.US) }
+
+            SettingsGroupCard(
+                header = "Local Crash Logs",
+                footer = "Crash reports are stored strictly on this device. Nothing is sent automatically.",
+            ) {
+                if (reports.isEmpty()) {
+                    Text(
+                        text = "No crash reports recorded.",
+                        style = EchoTextStyles.SettingsItem.copy(fontSize = 14.sp, fontWeight = FontWeight.Normal),
+                        color = Color(0xFF8E8E93),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 18.dp),
+                    )
+                } else {
+                    reports.forEachIndexed { idx, report ->
+                        val isExpanded = expandedFileName == report.fileName
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    expandedFileName = if (isExpanded) null else report.fileName
+                                }
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = report.source,
+                                    style = EchoTextStyles.SettingsItem.copy(fontSize = 12.sp, fontWeight = FontWeight.SemiBold),
+                                    color = if (report.source.equals("Rust", ignoreCase = true)) {
+                                        Color(0xFFFF9F0A)
+                                    } else {
+                                        Color(0xFFFB2C48)
+                                    },
+                                )
+                                Text(
+                                    text = dateFmt.format(java.util.Date(report.timestampMs)),
+                                    style = EchoTextStyles.SettingsItem.copy(fontSize = 12.sp, fontWeight = FontWeight.Normal),
+                                    color = Color(0xFF8E8E93),
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = report.summary,
+                                style = EchoTextStyles.SettingsItem.copy(fontSize = 14.sp, fontWeight = FontWeight.Normal),
+                                color = EchoColors.White,
+                                maxLines = if (isExpanded) Int.MAX_VALUE else 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (isExpanded) {
+                                Spacer(modifier = Modifier.height(10.dp))
+                                Text(
+                                    text = report.content.trimEnd(),
+                                    fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                                    fontSize = 11.sp,
+                                    lineHeight = 15.sp,
+                                    color = Color.White.copy(alpha = 0.78f),
+                                )
+                                Spacer(modifier = Modifier.height(10.dp))
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(20.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = "Copy",
+                                        style = EchoTextStyles.SettingsItem.copy(fontSize = 13.sp, fontWeight = FontWeight.Medium),
+                                        color = Color(0xFF0A84FF),
+                                        modifier = Modifier.clickable {
+                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                            cm.setPrimaryClip(ClipData.newPlainText("Echo Crash Report", report.content))
+                                            onShowToast?.invoke("Copied crash report")
+                                        },
+                                    )
+                                    Text(
+                                        text = "Share",
+                                        style = EchoTextStyles.SettingsItem.copy(fontSize = 13.sp, fontWeight = FontWeight.Medium),
+                                        color = Color(0xFF0A84FF),
+                                        modifier = Modifier.clickable {
+                                            val sendIntent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                                                type = "text/plain"
+                                                putExtra(android.content.Intent.EXTRA_SUBJECT, "Echo Crash Report (${report.source})")
+                                                putExtra(android.content.Intent.EXTRA_TEXT, report.content)
+                                            }
+                                            context.startActivity(android.content.Intent.createChooser(sendIntent, "Share Crash Report"))
+                                        },
+                                    )
+                                    Text(
+                                        text = "Delete",
+                                        style = EchoTextStyles.SettingsItem.copy(fontSize = 13.sp, fontWeight = FontWeight.Medium),
+                                        color = Color(0xFFFF453A),
+                                        modifier = Modifier.clickable {
+                                            com.leanwell.echo.data.CrashReportStore.deleteReport(context, report.fileName)
+                                            reports = com.leanwell.echo.data.CrashReportStore.listReports(context)
+                                            if (expandedFileName == report.fileName) expandedFileName = null
+                                            onShowToast?.invoke("Deleted crash report")
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                        if (idx < reports.lastIndex) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 16.dp)
+                                    .height(0.5.dp)
+                                    .background(Color.White.copy(alpha = 0.08f)),
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (reports.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(14.dp))
+                SettingsGroupCard(header = null) {
+                    Text(
+                        text = "Clear All Crash Reports",
+                        style = EchoTextStyles.SettingsItem.copy(fontSize = 15.sp, fontWeight = FontWeight.Medium),
+                        color = Color(0xFFFF453A),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                com.leanwell.echo.data.CrashReportStore.clearAll(context)
+                                reports = emptyList()
+                                expandedFileName = null
+                                onShowToast?.invoke("Cleared all crash reports")
+                            }
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                    )
+                }
+            }
         }
 
         if (currentPage == SettingsPage.About) {

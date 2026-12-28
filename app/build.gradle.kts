@@ -59,8 +59,8 @@ android {
         applicationId = "com.leanwell.echo"
         minSdk = 33
         targetSdk = 37
-        versionCode = echoVersionCodeOverride ?: 2
-        versionName = echoVersionNameOverride ?: "0.2.0"
+        versionCode = echoVersionCodeOverride ?: 3
+        versionName = echoVersionNameOverride ?: "0.2.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
@@ -80,6 +80,10 @@ android {
     }
 
     buildTypes {
+        debug {
+            applicationIdSuffix = ".debug"
+            versionNameSuffix = "-debug"
+        }
         release {
             if (hasReleaseSigning) {
                 signingConfig = signingConfigs.getByName("release")
